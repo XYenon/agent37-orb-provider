@@ -37,12 +37,23 @@ home: a fresh install with flags, interactive prompts for every install option, 
 existing `config.json` and `env` (auto-upgrade without changing either), an explicit `upgrade`,
 `uninstall --yes`, `--keep-config`, `--keep-linger`, uninstall without an installation, a
 non-interactive install with missing tokens, and a non-TTY uninstall without `--yes`. The checks
-also covered that
-`config.json` holds only the supplied Agent37 key and settings (template, region, type,
-resources, and disk_grow.enabled appear only when given), invalid type and resources values are
-rejected before either file is written, `env` holds only `AMP_ORB_PROVIDER_TOKEN`, the disk-grow
-timer is enabled or disabled to match `disk_grow.enabled`, and linger is disabled only when this
-installer enabled it.
+also covered that `config.json` holds the supplied Agent37 key and settings with the template
+derived from the image, invalid type and resources values are rejected before either file is
+written, `env` holds only `AMP_ORB_PROVIDER_TOKEN`, the disk-grow timer is enabled or disabled to
+match `disk_grow.enabled`, and linger is disabled only when this installer enabled it.
+
+The template check was exercised against a local mock of the Agent37 templates API, pointed at
+with `AGENT37_API_BASE`: an official template with the right entrypoint, a missing template
+registered automatically, a wrong official entrypoint patched through `PATCH`, an arch template
+registered without an entrypoint, an unreachable API that aborts the install, and an upgrade that
+also ensures the configured template. Registration bodies were checked to carry
+`entrypoint: ["sleep", "infinity"]` for the official image and no entrypoint for arch. The checks
+also covered existing installs, a trailing-slash API base, an empty 200 body, and a 201 PATCH
+response.
+
+The missing-Amp path was checked with a curl stub for the official installer: the default install
+created `~/.local/bin/amp` and continued, an interactive prompt could install or abort,
+`--no-install-amp` aborted before writing files, and a failing installer aborted too.
 
 ## Real Agent37 smoke test
 

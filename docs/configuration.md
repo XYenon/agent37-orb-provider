@@ -5,8 +5,8 @@ Settings live in `$XDG_CONFIG_HOME/agent37-orb-provider/config.json`, usually
 systemd units do not load other environment configuration. The adjacent `env` file holds only
 `AMP_ORB_PROVIDER_TOKEN`, because `amp orb provider` reads that token from the environment.
 
-The installer writes `config.json` and `env` with mode `0600`. `config.json` holds only the
-values supplied during installation: `agent37_api_key`, plus `template`, `region`, `type`,
+The installer writes `config.json` and `env` with mode `0600`. `config.json` holds
+`agent37_api_key` and the `template` derived from the selected image, plus `region`, `type`,
 `resources`, or `disk_grow.enabled` when they were given. `dispatch.sh` and `disk-grow.sh` fill
 every omitted field from the defaults below. `config.example.json` lists every field with its
 default for reference, and `env.example` holds only the provider token.

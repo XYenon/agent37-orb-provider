@@ -13,14 +13,17 @@ api_key='sk_live_...'
 ## Register templates
 
 Agent37 rejects direct image references on instance create, so register each image you want to
-use as a workspace template first. The dispatch chooses the template from the Amp orb type.
+use as a workspace template first. The dispatch chooses the template from the Amp orb type. The
+one-click installer registers the selected image's template automatically; the commands here are
+for a manual install or for repairing a template by hand.
 
 The image needs a long-running `ENTRYPOINT`/`CMD`, a shell, and the default `user`/`/home/user`
 (or the `mount_path` you choose) for the Amp bootstrap. The `amp` CLI must be present. The official
 `amp-orb` image's `CMD` is `python3`, which exits, so its template overrides the entrypoint with
-`sleep infinity`; the `arch-orb` image already ends with `sleep infinity`. An image with no HTTP
-service can omit `default_port` and be driven through exec. Build for `linux/amd64` and keep it
-under the image cap; see
+`sleep infinity`; the `arch-orb` image already ends with `sleep infinity`. Agent37's template
+`entrypoint` replaces both the image's `ENTRYPOINT` and `CMD`; the template API has no separate
+`cmd` field. An image with no HTTP service can omit `default_port` and be driven through exec.
+Build for `linux/amd64` and keep it under the image cap; see
 [Register a workspace template](https://www.agent37.com/docs/agents-api/templates).
 
 ### Official Amp orb image
@@ -68,6 +71,8 @@ If Agent37 rejects the multi-architecture index, use the amd64 manifest digest i
 ```text
 us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb@sha256:95c969db0a65487a0830ca5c7e966e74720586e56759c89c1b745010063340a8
 ```
+
+For automatic registration, set `AGENT37_OFFICIAL_IMAGE_REF` to that digest.
 
 ### arch-orb image (template `amp-orb-arch`)
 
@@ -134,12 +139,25 @@ The script downloads the provider files from the same branch when it is not sitt
 so this works from any directory. From a checkout, `./install.sh install` does the same.
 
 The installer prompts for the Amp provider token (`aop_live_...`), Agent37 API key
-(`sk_live_...`), default template, region, instance type (default `default`), default resources
-(`CPU:MEMORY:DISK`, default `2:4:2`), and whether to grow orb disks automatically. It writes
-`env` and a `config.json` that holds only what you supplied: the Agent37 API key, plus
-`template`, `region`, `type`, `resources`, or `disk_grow.enabled` when you enter a value instead
-of accepting the default. Pass `--template`, `--region`, `--type`, `--resources`, `--disk-grow`,
-or `--no-disk-grow` to skip the matching prompt. Everything else comes from the defaults in
+(`sk_live_...`), Amp orb image (official or arch), region, instance type (default `default`),
+default resources (`CPU:MEMORY:DISK`, default `2:4:2`), and whether to grow orb disks
+automatically. The token and API key prompts do not echo the value. Choosing an image derives the
+template name (`amp-orb` or `amp-orb-arch`); there is no separate template prompt.
+
+It writes `env` and a `config.json` with the Agent37 API key and the template derived from the
+image, plus `region`, `type`, `resources`, or `disk_grow.enabled` when you enter a value instead
+of accepting the default. Pass `--image`, `--region`, `--type`, `--resources`, `--disk-grow`, or
+`--no-disk-grow` to skip the matching prompt.
+
+If the Amp CLI is missing, the installer runs the official install command
+`curl -fsSL https://ampcode.com/install.sh | bash` before continuing. An interactive install asks
+first; `--no-install-amp` disables the automatic install.
+
+Before writing the files, the installer checks the selected template through the Agent37 API. It
+confirms that the template exists and, for the official image, that its entrypoint is
+`["sleep","infinity"]`. It registers a missing template and patches a wrong official entrypoint
+without asking. On an existing installation it reads `config.json` and ensures that template in
+the same way. Everything else comes from the defaults in
 [Configuration](configuration.md#fields), and you can add any of those keys to `config.json`
 later. The installer then installs the scripts and systemd user units, enables the provider (and
 the disk-grow timer unless `--no-disk-grow` is used), and enables linger so the provider keeps
@@ -152,14 +170,15 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
   bash -s -- install --non-interactive --token aop_live_... --api-key sk_live_...
 ```
 
-Add `--type`, `--resources`, or `--no-disk-grow` to the same command when you want a different
-default shape or no automatic disk growth.
+Add `--image`, `--type`, `--resources`, `--no-disk-grow`, or `--no-install-amp` to the same
+command when you want a different image or default shape, no automatic disk growth, or to skip
+installing a missing Amp CLI.
 
 `--non-interactive` makes a missing required value an error instead of a prompt.
 
-Run `install` again to upgrade. If `config.json` and `env` already exist, it updates only the
-scripts and units and leaves both files unchanged. `./install.sh upgrade` does the same
-explicitly.
+Run `install` again to upgrade. If `config.json` and `env` already exist, it updates the scripts
+and units, leaves both files unchanged, and ensures the template named in `config.json` is
+registered. `./install.sh upgrade` does the same explicitly.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh | bash -s -- uninstall

@@ -21,6 +21,11 @@ fi
 REPO_URL=${AGENT37_ORB_REPO:-https://github.com/XYenon/agent37-orb-provider}
 REF=${AGENT37_ORB_REF:-main}
 SOURCE_URL=${AGENT37_ORB_SOURCE_URL:-$REPO_URL/archive/refs/heads/$REF.tar.gz}
+API_BASE=${AGENT37_API_BASE:-https://api.agent37.com}
+API_BASE=${API_BASE%/}
+AMP_INSTALL_URL='https://ampcode.com/install.sh'
+OFFICIAL_IMAGE_REF=${AGENT37_OFFICIAL_IMAGE_REF:-us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest}
+ARCH_IMAGE_REF=${AGENT37_ARCH_IMAGE_REF:-ghcr.io/xyenon/arch-orb:latest}
 
 SERVICE=agent37-orb-provider.service
 DISK_SERVICE=agent37-orb-provider-disk-grow.service
@@ -38,6 +43,7 @@ TMP_DISK_STATE_DIR=${TMPDIR:-/tmp}/agent37-orb-provider
 action=install
 token=''
 api_key=''
+image=''
 template=''
 region=''
 type=''
@@ -45,12 +51,13 @@ resources=''
 resources_json='null'
 # Set only when the user supplies a value (flag or prompt); the installer
 # leaves values they did not choose out of config.json.
-template_given=0
 region_given=0
 type_given=0
 resources_given=0
 disk_grow=1
 disk_grow_given=0
+install_amp=1
+install_amp_given=0
 non_interactive=0
 assume_yes=0
 keep_linger=0
@@ -60,6 +67,11 @@ linger_owned=0
 tmp_env=''
 tmp_config=''
 tmp_source=''
+tmp_api_out=''
+tmp_api_err=''
+TEMPLATE_STATUS=''
+TEMPLATE_BODY=''
+TEMPLATE_ERROR=''
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -69,7 +81,7 @@ die() {
 }
 
 cleanup() {
-	rm -f "${tmp_env:-}" "${tmp_config:-}"
+	rm -f "${tmp_env:-}" "${tmp_config:-}" "${tmp_api_out:-}" "${tmp_api_err:-}"
 	[ -z "$tmp_source" ] || rm -rf "$tmp_source"
 }
 trap cleanup EXIT
@@ -84,12 +96,13 @@ Usage:
 Install options:
   --token TOKEN          Amp self-hosted orb provider token (aop_live_...)
   --api-key KEY          Agent37 workspace API key (sk_live_...)
-  --template NAME        Default Agent37 template (default: amp-orb)
+  --image IMAGE          Amp orb image: official or arch (default: official)
   --region REGION        Agent37 region (default: us)
   --type TYPE            Default instance type: default, performance, or vm
   --resources SHAPE      Default CPU:MEMORY:DISK, e.g. 4:8:5
   --disk-grow            Grow orb disks automatically (default)
   --no-disk-grow         Do not grow orb disks automatically
+  --no-install-amp       Do not install the Amp CLI when it is missing (default: install)
   --non-interactive      Do not prompt; fail if required values are missing
 
 Uninstall options:
@@ -128,7 +141,7 @@ parse_config_option() {
 	printf -v "${name//-/_}" '%s' "$2"
 	if [ -n "$2" ]; then
 		case "$name" in
-		template | region | type | resources) printf -v "${name}_given" 1 ;;
+		region | type | resources) printf -v "${name}_given" 1 ;;
 		esac
 	fi
 	config_option_seen=1
@@ -136,12 +149,12 @@ parse_config_option() {
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--token | --api-key | --template | --region | --type | --resources)
+	--token | --api-key | --image | --region | --type | --resources)
 		[ $# -ge 2 ] || die "$1 requires a value"
 		parse_config_option "$1" "$2"
 		shift 2
 		;;
-	--token=* | --api-key=* | --template=* | --region=* | --type=* | --resources=*)
+	--token=* | --api-key=* | --image=* | --region=* | --type=* | --resources=*)
 		parse_config_option "${1%%=*}" "${1#*=}"
 		shift
 		;;
@@ -155,6 +168,11 @@ while [ $# -gt 0 ]; do
 		disk_grow=0
 		disk_grow_given=1
 		config_option_seen=1
+		shift
+		;;
+	--no-install-amp)
+		install_amp=0
+		install_amp_given=1
 		shift
 		;;
 	--non-interactive)
@@ -184,7 +202,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$action" = uninstall ]; then
-	if [ "$config_option_seen" = 1 ]; then
+	if [ "$config_option_seen" = 1 ] || [ "$install_amp_given" = 1 ]; then
 		die "uninstall does not accept install options"
 	fi
 else
@@ -251,6 +269,21 @@ check_source_files() {
 	done
 }
 
+install_amp_cli() {
+	if [ "$install_amp" = 1 ] && [ "$non_interactive" = 0 ] && has_terminal; then
+		prompt_yes_no "Amp CLI was not found. Install it now? (y/n)" "Y" install_amp || true
+	fi
+	[ "$install_amp" = 1 ] || die "the Amp CLI was not found; install it at $HOME_DIR/.local/bin/amp first"
+	log "installing the Amp CLI from $AMP_INSTALL_URL"
+	if ! curl -fsSL "$AMP_INSTALL_URL" | bash; then
+		die "could not install the Amp CLI; install it at $HOME_DIR/.local/bin/amp first"
+	fi
+	if [ ! -x "$HOME_DIR/.local/bin/amp" ]; then
+		die "the Amp CLI installer did not create $HOME_DIR/.local/bin/amp"
+	fi
+	log "Amp CLI installed at $HOME_DIR/.local/bin/amp"
+}
+
 check_install_dependencies() {
 	local cmd path
 	command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
@@ -262,7 +295,7 @@ check_install_dependencies() {
 		if path=$(type -P amp); then
 			warn "amp is at $path, but the units expect $HOME_DIR/.local/bin/amp; symlink it or edit the units"
 		else
-			die "the Amp CLI was not found; install it at $HOME_DIR/.local/bin/amp first"
+			install_amp_cli
 		fi
 	fi
 	if ! command -v loginctl >/dev/null 2>&1; then
@@ -273,7 +306,7 @@ check_install_dependencies() {
 prompt_secret() {
 	local label=$1 var=$2 value=''
 	while [ -z "$value" ]; do
-		printf '%s: ' "$label" >&2
+		printf '%s [input hidden]: ' "$label" >&2
 		IFS= read -r -s value </dev/tty || die "aborted"
 		printf '\n' >&2
 		[ -n "$value" ] || printf 'Value cannot be empty.\n' >&2
@@ -345,6 +378,10 @@ validate_config() {
 	case "$region" in
 	*[!A-Za-z0-9-]*) die "region contains invalid characters: $region" ;;
 	esac
+	case "$image" in
+	official | arch) ;;
+	*) die "image must be official or arch: $image" ;;
+	esac
 	case "$type" in
 	'' | default | performance | vm) ;;
 	*) die "type must be default, performance, or vm: $type" ;;
@@ -365,8 +402,123 @@ validate_config() {
 	fi
 }
 
+urlencode() { jq -rn --arg value "$1" '$value | @uri'; }
+
+template_error_detail() {
+	local detail
+	detail=$(jq -r '
+		if (.error | type) == "object" then
+			([.error.code, .error.message] | map(select(. != null)) | join(": "))
+		elif (.error | type) == "string" then .error
+		else empty end
+	' <<<"$TEMPLATE_BODY" 2>/dev/null || true)
+	if [ -n "$detail" ]; then
+		printf '%s' "$detail"
+	elif [ -n "$TEMPLATE_ERROR" ]; then
+		printf '%s' "$TEMPLATE_ERROR"
+	else
+		printf '%s' "$TEMPLATE_BODY"
+	fi
+}
+
+template_api() {
+	local method=$1 path=$2 data=${3-} timeout=${4:-30}
+	local args
+	tmp_api_out=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-api.XXXXXX")
+	tmp_api_err=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-api-err.XXXXXX")
+	args=(-sS -o "$tmp_api_out" -w '%{http_code}' -X "$method" "$API_BASE$path"
+		-H "Authorization: Bearer $api_key" --connect-timeout 5 --max-time "$timeout")
+	if [ -n "$data" ]; then
+		args+=(-H 'Content-Type: application/json' --data "$data")
+	fi
+	TEMPLATE_STATUS=$(curl "${args[@]}" 2>"$tmp_api_err") || TEMPLATE_STATUS=000
+	TEMPLATE_BODY=$(cat "$tmp_api_out" 2>/dev/null || true)
+	TEMPLATE_ERROR=$(cat "$tmp_api_err" 2>/dev/null || true)
+	rm -f "$tmp_api_out" "$tmp_api_err"
+}
+
+create_template() {
+	local ref body
+	case "$image" in
+	arch) ref=$ARCH_IMAGE_REF ;;
+	*) ref=$OFFICIAL_IMAGE_REF ;;
+	esac
+	if [ "$image" = official ]; then
+		body=$(jq -cn --arg name "$template" --arg ref "$ref" \
+			'{name: $name, image_ref: $ref, entrypoint: ["sleep", "infinity"]}')
+	else
+		body=$(jq -cn --arg name "$template" --arg ref "$ref" '{name: $name, image_ref: $ref}')
+	fi
+	log "registering Agent37 template \"$template\" from $ref (this can take a few minutes)"
+	template_api POST '/v1/templates' "$body" 300
+	case "$TEMPLATE_STATUS" in
+	2[0-9][0-9]) log "registered Agent37 template \"$template\"" ;;
+	*) die "could not register Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+	esac
+}
+
+patch_template_now() {
+	local path
+	path="/v1/templates/$(urlencode "$template")"
+	log "patching Agent37 template \"$template\" entrypoint to sleep infinity"
+	template_api PATCH "$path" '{"entrypoint":["sleep","infinity"]}' 30
+	case "$TEMPLATE_STATUS" in
+	2[0-9][0-9]) log "patched Agent37 template \"$template\"" ;;
+	*) die "could not patch Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+	esac
+}
+
+load_existing_config() {
+	api_key=$(jq -r '.agent37_api_key // ""' "$CONFIG_FILE" 2>/dev/null) ||
+		die "cannot read configuration from $CONFIG_FILE"
+	[ -n "$api_key" ] || die "agent37_api_key is missing from $CONFIG_FILE"
+	template=$(jq -r '.template // "amp-orb"' "$CONFIG_FILE" 2>/dev/null) ||
+		die "cannot read template from $CONFIG_FILE"
+	case "$template" in
+	amp-orb-arch) image=arch ;;
+	*) image=official ;;
+	esac
+}
+
+check_template() {
+	local path problem=''
+	path="/v1/templates/$(urlencode "$template")"
+	template_api GET "$path"
+	case "$TEMPLATE_STATUS" in
+	2[0-9][0-9]) ;;
+	404) problem=missing ;;
+	*) die "could not check Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+	esac
+	if [ -z "$problem" ] && [ "$image" = official ]; then
+		if ! jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"$TEMPLATE_BODY"; then
+			problem=entrypoint
+		fi
+	fi
+	if [ -z "$problem" ]; then
+		if [ "$image" = official ]; then
+			log "Agent37 template \"$template\" is registered with entrypoint sleep infinity"
+		else
+			log "Agent37 template \"$template\" is registered"
+		fi
+		return 0
+	fi
+	if [ "$problem" = missing ]; then
+		create_template
+	else
+		patch_template_now
+		template_api GET "$path"
+		case "$TEMPLATE_STATUS" in
+		2[0-9][0-9]) ;;
+		*) die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong" ;;
+		esac
+		jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"$TEMPLATE_BODY" ||
+			die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong"
+		log "Agent37 template \"$template\" entrypoint is now sleep infinity"
+	fi
+}
+
 gather_config() {
-	local interactive=0 missing=''
+	local missing='' interactive=0
 	if [ "$non_interactive" = 0 ] && has_terminal; then
 		interactive=1
 	fi
@@ -387,15 +539,17 @@ gather_config() {
 	if [ -n "$missing" ]; then
 		die "missing required configuration:$missing; pass --token/--api-key or run interactively"
 	fi
-	if [ -z "$template" ]; then
+	if [ -z "$image" ]; then
 		if [ "$interactive" = 1 ]; then
-			if prompt_value "Default Agent37 template" "amp-orb" template; then
-				template_given=1
-			fi
+			prompt_value "Amp orb image (official/arch)" "official" image || true
 		else
-			template=amp-orb
+			image=official
 		fi
 	fi
+	case "$image" in
+	arch) template=amp-orb-arch ;;
+	*) template=amp-orb ;;
+	esac
 	if [ -z "$region" ]; then
 		if [ "$interactive" = 1 ]; then
 			if prompt_value "Agent37 region" "us" region; then
@@ -451,14 +605,12 @@ write_config() {
 		--arg region "$region" \
 		--arg type "$type" \
 		--argjson resources "$resources_json" \
-		--argjson template_given "$template_given" \
 		--argjson region_given "$region_given" \
 		--argjson type_given "$type_given" \
 		--argjson resources_given "$resources_given" \
 		--argjson disk_grow "$disk_grow" \
 		--argjson disk_grow_given "$disk_grow_given" '
-			{agent37_api_key: $api_key}
-			+ (if $template_given == 1 then {template: $template} else {} end)
+			{agent37_api_key: $api_key, template: $template}
 			+ (if $region_given == 1 then {region: $region} else {} end)
 			+ (if $type_given == 1 then {type: $type} else {} end)
 			+ (if $resources_given == 1 then {resources: $resources} else {} end)
@@ -581,8 +733,11 @@ do_install() {
 			warn "configuration options are ignored on upgrade; edit config.json and env to change configuration"
 		fi
 		log "existing installation found; updating files and leaving configuration unchanged"
+		load_existing_config
+		check_template
 	else
 		gather_config
+		check_template
 		log "installing Agent37 orb provider"
 		write_env
 		write_config
@@ -609,7 +764,7 @@ do_install() {
 	if [ "$existing" = 1 ]; then
 		log "configuration left unchanged"
 	else
-		log "register the Agent37 template \"$template\" before the first spawn; see docs/installation.md#register-templates"
+		log "Agent37 template \"$template\" is ready"
 	fi
 	log "check: systemctl --user status $SERVICE"
 }

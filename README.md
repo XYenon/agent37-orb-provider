@@ -15,19 +15,16 @@ directly, because the `agent37` CLI covers templates and SSH but not instance li
 
 ## Quick start
 
-1. [Register an Agent37 template](docs/installation.md#register-templates): `amp-orb` for the
-   official Amp image, or `amp-orb-arch` for Arch Linux.
-2. Install the provider:
+```bash
+curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh | bash -s -- install
+```
 
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh | bash -s -- install
-   ```
-
-   The script downloads the provider files from the same branch, prompts for the Amp provider
-   token, Agent37 API key, template, and region, then installs and starts the systemd user units.
-   Pass `--non-interactive --token ... --api-key ...` to run it unattended, or run
-   `./install.sh install` from a checkout. See
-   [Installation](docs/installation.md#one-click-install) for every flag and the manual steps.
+The script downloads the provider files from the same branch, prompts for the Amp provider
+token, Agent37 API key, image (official or arch), and region, registers the selected image's
+template, then installs and starts the systemd user units. Pass
+`--non-interactive --token ... --api-key ...` to run it unattended, or run
+`./install.sh install` from a checkout. See
+[Installation](docs/installation.md#one-click-install) for every flag and the manual steps.
 
 ## Documentation
 
@@ -44,7 +41,8 @@ directly, because the `agent37` CLI covers templates and SSH but not instance li
 - An Agent37 workspace API key (`sk_live_...`) and an Amp self-hosted orb provider token
   (`aop_live_...`)
 - A systemd user manager for the installer and service
-- The Amp CLI at `~/.local/bin/amp` (the units use that path)
+- The Amp CLI at `~/.local/bin/amp` (the units use that path). The installer installs it
+  automatically when missing; pass `--no-install-amp` to skip that.
 - Outbound HTTPS from the provider host to `api.agent37.com`, `sandbox.agent37.app`, and
   `ampcode.com`
 
