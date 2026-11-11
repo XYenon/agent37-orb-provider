@@ -1,0 +1,8 @@
+[Unit]
+Description=Grow Agent37 orb disks when the persistent workspace is nearly full
+
+[Service]
+Type=oneshot
+ExecStart=%D/agent37-orb-provider/disk-grow.sh
+TimeoutStartSec=15min
+NoNewPrivileges=yes

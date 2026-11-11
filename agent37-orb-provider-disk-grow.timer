@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Agent37 orb disk usage every minute
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+Unit=agent37-orb-provider-disk-grow.service
+
+[Install]
+WantedBy=timers.target

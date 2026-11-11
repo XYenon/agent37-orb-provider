@@ -1,0 +1,17 @@
+[Unit]
+Description=Agent37 orb provider for Amp
+Documentation=https://ampcode.com/docs/orbs/self-hosted
+
+[Service]
+Type=simple
+EnvironmentFile=%E/agent37-orb-provider/env
+WorkingDirectory=%h
+RuntimeDirectory=agent37-orb-provider
+ExecStart=%h/.local/bin/amp orb provider %D/agent37-orb-provider/dispatch.sh
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
