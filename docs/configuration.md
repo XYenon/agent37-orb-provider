@@ -5,9 +5,11 @@ Settings live in `$XDG_CONFIG_HOME/agent37-orb-provider/config.json`, usually
 systemd units do not load other environment configuration. The adjacent `env` file holds only
 `AMP_ORB_PROVIDER_TOKEN`, because `amp orb provider` reads that token from the environment.
 
-The installer writes `config.json` and `env` with mode `0600`. `config.example.json` and
-`env.example` in the repository are templates; the installer fills in the API key, template,
-region, and provider token.
+The installer writes `config.json` and `env` with mode `0600`. `config.json` holds only the
+values supplied during installation: `agent37_api_key`, plus `template`, `region`, `type`,
+`resources`, or `disk_grow.enabled` when they were given. `dispatch.sh` and `disk-grow.sh` fill
+every omitted field from the defaults below. `config.example.json` lists every field with its
+default for reference, and `env.example` holds only the provider token.
 
 ## Fields
 
@@ -16,7 +18,6 @@ Required:
 | JSON key | Meaning |
 | --- | --- |
 | `agent37_api_key` | Agent37 workspace API key (`sk_live_...`) |
-| `template` | Default workspace template; orb types can override it, default `amp-orb` |
 
 Optional:
 
@@ -24,9 +25,10 @@ Optional:
 | --- | --- | --- |
 | `api_base` | `https://api.agent37.com` | Control-plane API base |
 | `exec_base` | `https://sandbox.agent37.app` | Exec API base |
+| `template` | `amp-orb` | Default workspace template; orb types can override it |
 | `region` | `us` | Default region for new instances; an `orb_type_map` entry can override it |
-| `type` | `null` | `default`, `performance`, or `vm` |
-| `resources` | `null` | Object, e.g. `{"cpu":2,"memory":4,"disk":5}` |
+| `type` | `default` | `default`, `performance`, or `vm` |
+| `resources` | `{"cpu":2,"memory":4,"disk":2}` | Object, e.g. `{"cpu":2,"memory":4,"disk":5}` |
 | `orb_type_map` | `null` | Map from Amp `ORB_TYPE` to `{template, type, cpu, memory, disk}` |
 | `mount_path` | `/home/user/workspace` | Persistent disk path; fixed for an instance's life |
 | `bootstrap_log` | `/home/user/.amp-bootstrap.log` | Where bootstrap output goes inside the orb |
@@ -39,6 +41,7 @@ Optional:
 | `lock_wait_seconds` | `60` | How long to wait for a concurrent job on the same orb |
 | `budget_seconds` | `270` | Wall-clock budget for one dispatch job. Amp requires a job to finish within 5 minutes, so every wait and retry stops when the budget runs out, each HTTP request caps its timeout at what is left, and the job fails instead of overrunning; Amp re-dispatches it |
 | `debug` | `false` | Log every API call (method, path, HTTP status). Debug lines never include the API key, `ORB_TOKEN`, or request and response bodies, so it is safe to leave on in the provider log; a request that ultimately fails still prints the response body in its error line |
+| `disk_grow.enabled` | `true` | Check disk usage and grow disks on each timer run; `false` makes every run exit immediately |
 | `disk_grow.step_gb` | `5` | Grow by this many GB when the threshold is reached |
 | `disk_grow.threshold_percent` | `90` | Grow when `df` reports at least this percentage used |
 | `disk_grow.min_free_gb` | `1` | Also grow when free space is below this many GB |
@@ -78,10 +81,10 @@ it. Agent37's persistent disk hides whatever it mounts on, so the dispatch uses 
 `/home/user/workspace/repo` on the persistent disk. The path is global, not per orb type; set
 `mount_path` only if your image keeps its data elsewhere.
 
-A thread that picks no type uses `template` (default `amp-orb`) and `resources` or Agent37's
-default. A type without `template` also falls back to `template`. A thread keeps its orb type for
-life, so changing the map affects new instances only; an existing instance keeps the template it
-was created from.
+A thread that picks no type uses `template` (default `amp-orb`) and the default resources
+(2 CPU, 4 GB memory, 2 GB disk). A type without `template` also falls back to `template`. A
+thread keeps its orb type for life, so changing the map affects new instances only; an existing
+instance keeps the template it was created from.
 
 The shapes cap disk at 12, 20, 40, and 80 GB for `default` s/m/l/xl and at 100 GB for `vm` and
 `performance`; see [Instance sizing](https://www.agent37.com/docs/agents-api/instance-sizing). The
@@ -90,8 +93,9 @@ that cap.
 
 ## Disk autogrow
 
-The 16-type matrix starts every orb at 5 GB. `agent37-orb-provider-disk-grow.timer` runs
-`disk-grow.sh` every minute. It lists the provider's Agent37 instances and keeps only the ones this
+An orb starts at its configured `resources.disk` (5 GB for every type in the example matrix).
+`agent37-orb-provider-disk-grow.timer` runs `disk-grow.sh` every minute. It lists the provider's
+Agent37 instances and keeps only the ones this
 provider created: those carrying the `metadata.amp_orb_id` that `dispatch.sh` sets on create. An
 instance made any other way, in the dashboard or by another tool, is never exec'd or resized, even
 when it uses a monitored template. Of those it filters to the templates named by `template` plus
@@ -123,8 +127,11 @@ systemctl --user start agent37-orb-provider-disk-grow.service
 journalctl --user -u agent37-orb-provider-disk-grow.service -n 30 --no-pager
 ```
 
-Set `"disk_grow": {"dry_run": true}` in `config.json` to log what would grow without calling
-resize. To change the interval, edit `OnBootSec` and `OnUnitActiveSec` in
+Set `"disk_grow": {"enabled": false}` in `config.json` to turn automatic growth off; each run
+then exits without listing instances or calling the API. The installer's `--no-disk-grow` flag
+writes this setting and leaves the timer disabled, and `./install.sh upgrade` enables or disables
+the timer to match `config.json`. Set `"disk_grow": {"dry_run": true}` to log what would grow
+without calling resize. To change the interval, edit `OnBootSec` and `OnUnitActiveSec` in
 `agent37-orb-provider-disk-grow.timer` and run `systemctl --user daemon-reload`.
 
 ## Regions and cost

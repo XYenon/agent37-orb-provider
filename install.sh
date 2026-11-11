@@ -27,7 +27,6 @@ DISK_SERVICE=agent37-orb-provider-disk-grow.service
 DISK_TIMER=agent37-orb-provider-disk-grow.timer
 UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER")
 SCRIPTS=(common.sh dispatch.sh disk-grow.sh)
-CONFIG_EXAMPLE=''
 ENV_EXAMPLE=''
 
 USER_NAME=${USER:-$(id -un)}
@@ -41,6 +40,17 @@ token=''
 api_key=''
 template=''
 region=''
+type=''
+resources=''
+resources_json='null'
+# Set only when the user supplies a value (flag or prompt); the installer
+# leaves values they did not choose out of config.json.
+template_given=0
+region_given=0
+type_given=0
+resources_given=0
+disk_grow=1
+disk_grow_given=0
 non_interactive=0
 assume_yes=0
 keep_linger=0
@@ -76,6 +86,10 @@ Install options:
   --api-key KEY          Agent37 workspace API key (sk_live_...)
   --template NAME        Default Agent37 template (default: amp-orb)
   --region REGION        Agent37 region (default: us)
+  --type TYPE            Default instance type: default, performance, or vm
+  --resources SHAPE      Default CPU:MEMORY:DISK, e.g. 4:8:5
+  --disk-grow            Grow orb disks automatically (default)
+  --no-disk-grow         Do not grow orb disks automatically
   --non-interactive      Do not prompt; fail if required values are missing
 
 Uninstall options:
@@ -112,18 +126,35 @@ fi
 parse_config_option() {
 	local name=${1#--}
 	printf -v "${name//-/_}" '%s' "$2"
+	if [ -n "$2" ]; then
+		case "$name" in
+		template | region | type | resources) printf -v "${name}_given" 1 ;;
+		esac
+	fi
 	config_option_seen=1
 }
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--token | --api-key | --template | --region)
+	--token | --api-key | --template | --region | --type | --resources)
 		[ $# -ge 2 ] || die "$1 requires a value"
 		parse_config_option "$1" "$2"
 		shift 2
 		;;
-	--token=* | --api-key=* | --template=* | --region=*)
+	--token=* | --api-key=* | --template=* | --region=* | --type=* | --resources=*)
 		parse_config_option "${1%%=*}" "${1#*=}"
+		shift
+		;;
+	--disk-grow)
+		disk_grow=1
+		disk_grow_given=1
+		config_option_seen=1
+		shift
+		;;
+	--no-disk-grow)
+		disk_grow=0
+		disk_grow_given=1
+		config_option_seen=1
 		shift
 		;;
 	--non-interactive)
@@ -211,12 +242,11 @@ fetch_source_files() {
 
 check_source_files() {
 	local file
-	if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/config.example.json" ]; then
+	if [ -z "$SCRIPT_DIR" ] || [ ! -f "$SCRIPT_DIR/env.example" ]; then
 		fetch_source_files
 	fi
-	CONFIG_EXAMPLE=$SCRIPT_DIR/config.example.json
 	ENV_EXAMPLE=$SCRIPT_DIR/env.example
-	for file in "${SCRIPTS[@]}" "${UNITS[@]}" config.example.json env.example; do
+	for file in "${SCRIPTS[@]}" "${UNITS[@]}" env.example; do
 		[ -f "$SCRIPT_DIR/$file" ] || die "missing $file next to install.sh"
 	done
 }
@@ -253,10 +283,49 @@ prompt_secret() {
 
 prompt_value() {
 	local label=$1 default=$2 var=$3 value=''
-	printf '%s [%s]: ' "$label" "$default" >&2
+	if [ -n "$default" ]; then
+		printf '%s [%s]: ' "$label" "$default" >&2
+	else
+		printf '%s [none]: ' "$label" >&2
+	fi
 	IFS= read -r value </dev/tty || die "aborted"
-	[ -n "$value" ] || value=$default
-	printf -v "$var" '%s' "$value"
+	if [ -n "$value" ]; then
+		printf -v "$var" '%s' "$value"
+		return 0
+	fi
+	printf -v "$var" '%s' "$default"
+	return 1
+}
+
+# Returns 0 when the user typed an answer, 1 when they accepted the default.
+prompt_yes_no() {
+	local label=$1 default=$2 var=$3 answer='' typed=0
+	while :; do
+		printf '%s [%s]: ' "$label" "$default" >&2
+		IFS= read -r answer </dev/tty || die "aborted"
+		if [ -n "$answer" ]; then
+			typed=1
+		else
+			answer=$default
+		fi
+		case "$answer" in
+		y | Y | yes | YES)
+			printf -v "$var" 1
+			;;
+		n | N | no | NO)
+			printf -v "$var" 0
+			;;
+		*)
+			printf 'Please answer y or n.\n' >&2
+			typed=0
+			continue
+			;;
+		esac
+		if [ "$typed" = 1 ]; then
+			return 0
+		fi
+		return 1
+	done
 }
 
 require_no_whitespace() { # <label> <value>
@@ -276,6 +345,24 @@ validate_config() {
 	case "$region" in
 	*[!A-Za-z0-9-]*) die "region contains invalid characters: $region" ;;
 	esac
+	case "$type" in
+	'' | default | performance | vm) ;;
+	*) die "type must be default, performance, or vm: $type" ;;
+	esac
+	if [ "$resources_given" = 1 ]; then
+		resources_json=$(jq -cn --arg value "$resources" '
+			($value | split(":")) as $parts
+			| if ($parts | length) == 3
+				and all($parts[]; test("^[0-9]+$") and (tonumber >= 1))
+			then {
+				cpu: ($parts[0] | tonumber),
+				memory: ($parts[1] | tonumber),
+				disk: ($parts[2] | tonumber)
+			}
+			else error("resources must be CPU:MEMORY:DISK with positive integers")
+			end
+		' 2>/dev/null) || die "resources must be CPU:MEMORY:DISK with positive integers, e.g. 4:8:5"
+	fi
 }
 
 gather_config() {
@@ -302,16 +389,35 @@ gather_config() {
 	fi
 	if [ -z "$template" ]; then
 		if [ "$interactive" = 1 ]; then
-			prompt_value "Default Agent37 template" "amp-orb" template
+			if prompt_value "Default Agent37 template" "amp-orb" template; then
+				template_given=1
+			fi
 		else
 			template=amp-orb
 		fi
 	fi
 	if [ -z "$region" ]; then
 		if [ "$interactive" = 1 ]; then
-			prompt_value "Agent37 region" "us" region
+			if prompt_value "Agent37 region" "us" region; then
+				region_given=1
+			fi
 		else
 			region=us
+		fi
+	fi
+	if [ -z "$type" ] && [ "$interactive" = 1 ]; then
+		if prompt_value "Default instance type (default/performance/vm)" "default" type; then
+			type_given=1
+		fi
+	fi
+	if [ -z "$resources" ] && [ "$interactive" = 1 ]; then
+		if prompt_value "Default resources CPU:MEMORY:DISK (e.g. 4:8:5)" "2:4:2" resources; then
+			resources_given=1
+		fi
+	fi
+	if [ "$disk_grow_given" = 0 ] && [ "$interactive" = 1 ]; then
+		if prompt_yes_no "Grow orb disks automatically? (y/n)" "Y" disk_grow; then
+			disk_grow_given=1
 		fi
 	fi
 	validate_config
@@ -337,18 +443,28 @@ write_config() {
 	local tmp
 	tmp=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-config.XXXXXX")
 	tmp_config=$tmp
-	jq --arg api_key "$api_key" --arg template "$template" --arg region "$region" '
-		.agent37_api_key = $api_key
-		| .template = $template
-		| .region = $region
-	' "$CONFIG_EXAMPLE" >"$tmp" ||
-		die "cannot build config.json from config.example.json"
-	jq -e --arg api_key "$api_key" --arg template "$template" --arg region "$region" '
-		.agent37_api_key == $api_key
-		and .template == $template
-		and .region == $region
-	' "$tmp" >/dev/null ||
-		die "config.example.json is missing required fields"
+	# Write only the values the user supplied; dispatch.sh and disk-grow.sh fill
+	# every other field from their built-in defaults.
+	jq -n \
+		--arg api_key "$api_key" \
+		--arg template "$template" \
+		--arg region "$region" \
+		--arg type "$type" \
+		--argjson resources "$resources_json" \
+		--argjson template_given "$template_given" \
+		--argjson region_given "$region_given" \
+		--argjson type_given "$type_given" \
+		--argjson resources_given "$resources_given" \
+		--argjson disk_grow "$disk_grow" \
+		--argjson disk_grow_given "$disk_grow_given" '
+			{agent37_api_key: $api_key}
+			+ (if $template_given == 1 then {template: $template} else {} end)
+			+ (if $region_given == 1 then {region: $region} else {} end)
+			+ (if $type_given == 1 then {type: $type} else {} end)
+			+ (if $resources_given == 1 then {resources: $resources} else {} end)
+			+ (if $disk_grow_given == 1 then {disk_grow: {enabled: ($disk_grow == 1)}} else {} end)
+		' >"$tmp" ||
+		die "cannot build config.json"
 	install -d -m 700 "$CONFIG_DIR"
 	install -m 600 "$tmp" "$CONFIG_FILE"
 	rm -f "$tmp"
@@ -377,6 +493,15 @@ units_installed() {
 
 linger_enabled() {
 	[ "$(loginctl show-user "$USER_NAME" -p Linger --value 2>/dev/null || true)" = yes ]
+}
+
+# The timer is enabled only when config.json leaves disk autogrow on, so
+# --no-disk-grow does not leave a timer that runs every minute just to exit.
+disk_grow_enabled() {
+	local value
+	value=$(jq -r '.disk_grow.enabled | if . == null then true else . end' "$CONFIG_FILE" 2>/dev/null) ||
+		return 1
+	[ "$value" != false ]
 }
 
 ensure_linger() {
@@ -413,18 +538,26 @@ read_state_linger() {
 
 enable_units() {
 	systemctl --user daemon-reload
-	systemctl --user enable --now "$SERVICE" "$DISK_TIMER"
+	systemctl --user enable --now "$SERVICE"
+	if disk_grow_enabled; then
+		systemctl --user enable --now "$DISK_TIMER"
+	else
+		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || true
+	fi
 	if ! systemctl --user is-active --quiet "$SERVICE"; then
 		warn "the provider service is not active; check: systemctl --user status $SERVICE"
 	fi
 }
 
 restart_units() {
-	local unit
 	systemctl --user daemon-reload
-	for unit in "$SERVICE" "$DISK_TIMER"; do
-		systemctl --user try-restart "$unit" 2>/dev/null || warn "could not restart $unit"
-	done
+	systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
+	if disk_grow_enabled; then
+		systemctl --user enable "$DISK_TIMER" 2>/dev/null || warn "could not enable $DISK_TIMER"
+		systemctl --user restart "$DISK_TIMER" 2>/dev/null || warn "could not restart $DISK_TIMER"
+	else
+		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || warn "could not disable $DISK_TIMER"
+	fi
 }
 
 do_install() {

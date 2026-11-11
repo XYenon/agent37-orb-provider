@@ -134,9 +134,16 @@ The script downloads the provider files from the same branch when it is not sitt
 so this works from any directory. From a checkout, `./install.sh install` does the same.
 
 The installer prompts for the Amp provider token (`aop_live_...`), Agent37 API key
-(`sk_live_...`), default template, and region. It writes `config.json` and `env`, installs the
-scripts and systemd user units, enables the provider and the disk-grow timer, and enables linger
-so the provider keeps running after you log out.
+(`sk_live_...`), default template, region, instance type (default `default`), default resources
+(`CPU:MEMORY:DISK`, default `2:4:2`), and whether to grow orb disks automatically. It writes
+`env` and a `config.json` that holds only what you supplied: the Agent37 API key, plus
+`template`, `region`, `type`, `resources`, or `disk_grow.enabled` when you enter a value instead
+of accepting the default. Pass `--template`, `--region`, `--type`, `--resources`, `--disk-grow`,
+or `--no-disk-grow` to skip the matching prompt. Everything else comes from the defaults in
+[Configuration](configuration.md#fields), and you can add any of those keys to `config.json`
+later. The installer then installs the scripts and systemd user units, enables the provider (and
+the disk-grow timer unless `--no-disk-grow` is used), and enables linger so the provider keeps
+running after you log out.
 
 For an unattended install, pass the values as flags:
 
@@ -144,6 +151,9 @@ For an unattended install, pass the values as flags:
 curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh |
   bash -s -- install --non-interactive --token aop_live_... --api-key sk_live_...
 ```
+
+Add `--type`, `--resources`, or `--no-disk-grow` to the same command when you want a different
+default shape or no automatic disk growth.
 
 `--non-interactive` makes a missing required value an error instead of a prompt.
 

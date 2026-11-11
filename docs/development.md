@@ -29,15 +29,20 @@ polling, a 409 capacity error logged without retrying in the same run, and an in
 output is empty being skipped. The mock kept the trailing newline in `stdout`, as the API does,
 which is why the parse takes the last non-empty line: no trailing newline, one, three, CRLF, and
 blank lines all resolve to the same `df` line. Its execs carry a per-run `name`, so a resend after
-a lost response returns the first run instead of re-running `df`.
+a lost response returns the first run instead of re-running `df`. A config with
+`disk_grow.enabled` false was checked to exit before any API call.
 
 `install.sh` was checked with mock `systemctl`, `loginctl`, and `amp` commands in a temporary
-home: a fresh install with flags, interactive prompts, an install on existing `config.json` and
-`env` (auto-upgrade without changing either), an explicit `upgrade`, `uninstall --yes`,
-`--keep-config`, `--keep-linger`, uninstall without an installation, a non-interactive install
-with missing tokens, and a non-TTY uninstall without `--yes`. The checks also covered that
-`config.json` holds the Agent37 key and settings, `env` holds only `AMP_ORB_PROVIDER_TOKEN`, and
-linger is disabled only when this installer enabled it.
+home: a fresh install with flags, interactive prompts for every install option, an install on
+existing `config.json` and `env` (auto-upgrade without changing either), an explicit `upgrade`,
+`uninstall --yes`, `--keep-config`, `--keep-linger`, uninstall without an installation, a
+non-interactive install with missing tokens, and a non-TTY uninstall without `--yes`. The checks
+also covered that
+`config.json` holds only the supplied Agent37 key and settings (template, region, type,
+resources, and disk_grow.enabled appear only when given), invalid type and resources values are
+rejected before either file is written, `env` holds only `AMP_ORB_PROVIDER_TOKEN`, the disk-grow
+timer is enabled or disabled to match `disk_grow.enabled`, and linger is disabled only when this
+installer enabled it.
 
 ## Real Agent37 smoke test
 

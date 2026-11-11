@@ -4,8 +4,8 @@
   "region": "us",
   "api_base": "https://api.agent37.com",
   "exec_base": "https://sandbox.agent37.app",
-  "type": null,
-  "resources": null,
+  "type": "default",
+  "resources": {"cpu":2,"memory":4,"disk":2},
   "orb_type_map": {
     "s": {"template":"amp-orb","type":"default","cpu":2,"memory":4,"disk":5},
     "m": {"template":"amp-orb","type":"default","cpu":4,"memory":8,"disk":5},
@@ -35,5 +35,5 @@
   "lock_wait_seconds": 60,
   "budget_seconds": 270,
   "debug": false,
-  "disk_grow": {"step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false}
+  "disk_grow": {"enabled": true, "step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false}
 }

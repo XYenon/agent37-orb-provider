@@ -40,6 +40,7 @@ CFG_EXEC_RETRY_MAX_DELAY=''
 CFG_API_TIMEOUT_SECONDS=''
 CFG_LOCK_WAIT_SECONDS=''
 CFG_DEBUG='false'
+CFG_DISK_GROW_ENABLED='true'
 CFG_DISK_GROW_STEP_GB=''
 CFG_DISK_GROW_THRESHOLD_PERCENT=''
 CFG_DISK_GROW_MIN_FREE_GB=''
@@ -58,6 +59,7 @@ DEFAULT_CONFIG='{
   "lock_wait_seconds": 60,
   "debug": false,
   "disk_grow": {
+    "enabled": true,
     "step_gb": 5,
     "threshold_percent": 90,
     "min_free_gb": 1,
@@ -89,6 +91,7 @@ load_config() {
 		(.api_timeout_seconds | tostring),
 		(.lock_wait_seconds | tostring),
 		(.debug | tostring),
+		(.disk_grow.enabled | tostring),
 		(.disk_grow.step_gb | tostring),
 		(.disk_grow.threshold_percent | tostring),
 		(.disk_grow.min_free_gb | tostring),
@@ -96,8 +99,9 @@ load_config() {
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
 	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE CFG_TEMPLATE CFG_ORB_TYPE_MAP \
 		CFG_MOUNT_PATH CFG_STATE_DIR CFG_EXEC_RETRY_ATTEMPTS CFG_EXEC_RETRY_MAX_DELAY \
-		CFG_API_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS CFG_DEBUG CFG_DISK_GROW_STEP_GB \
-		CFG_DISK_GROW_THRESHOLD_PERCENT CFG_DISK_GROW_MIN_FREE_GB CFG_DISK_GROW_DRY_RUN <<<"$values"
+		CFG_API_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS CFG_DEBUG CFG_DISK_GROW_ENABLED \
+		CFG_DISK_GROW_STEP_GB CFG_DISK_GROW_THRESHOLD_PERCENT CFG_DISK_GROW_MIN_FREE_GB \
+		CFG_DISK_GROW_DRY_RUN <<<"$values"
 	CFG_API_BASE=${CFG_API_BASE%/}
 	CFG_EXEC_BASE=${CFG_EXEC_BASE%/}
 	if [ -z "$CFG_STATE_DIR" ]; then
@@ -238,6 +242,14 @@ main() {
 	command -v jq >/dev/null 2>&1 || die 'jq is required'
 	command -v flock >/dev/null 2>&1 || die 'flock is required'
 	load_config
+	case "$CFG_DISK_GROW_ENABLED" in
+	true | false) ;;
+	*) die 'disk_grow.enabled must be true or false' ;;
+	esac
+	if [ "$CFG_DISK_GROW_ENABLED" = false ]; then
+		debug 'disk autogrow is disabled'
+		return 0
+	fi
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
 	[ -n "$CFG_MOUNT_PATH" ] || die 'mount_path must not be empty'
 	require_integer 'disk_grow.step_gb' "$CFG_DISK_GROW_STEP_GB" 1 100

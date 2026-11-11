@@ -42,10 +42,11 @@
   a lost response returns the first run instead of starting the command twice.
 - Instances are created with `auto_sleep: false`; the Amp provider owns pause/resume, so Agent37
   never sleeps an orb on its own.
-- The disk-grow timer starts every orb at 5 GB and grows it in 5 GB steps to the shape max.
-  Growth recreates the container and loses in-memory state; files under `mount_path`
-  survive. Disk only grows; it cannot shrink. Stopped or sleeping orbs are skipped, and a
-  `409 capacity_unavailable` is retried on the next timer run.
+- The disk-grow timer grows an orb from its configured `resources.disk` (5 GB for every type in
+  the example matrix) in 5 GB steps to the shape max. Growth recreates the container and loses
+  in-memory state; files under `mount_path` survive. Disk only grows; it cannot shrink. Stopped
+  or sleeping orbs are skipped, and a `409 capacity_unavailable` is retried on the next timer
+  run.
 - An instance created with a different `mount_path` keeps it for life. If the disk was
   mounted on `/home/user`, it hides the image's `/home/user/.amp` and breaks
   `/usr/local/bin/amp`; delete that instance and let the next spawn create a new one with
