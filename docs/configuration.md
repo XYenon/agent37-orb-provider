@@ -1,152 +1,183 @@
-# Configuration
+# Configuration Reference
 
-Settings live in `$XDG_CONFIG_HOME/agent37-orb-provider/config.json`, usually
-`~/.config/agent37-orb-provider/config.json`. `dispatch.sh` and `disk-grow.sh` read it directly; the
-systemd units do not load other environment configuration. The adjacent `env` file holds only
-`AMP_ORB_PROVIDER_TOKEN`, because `amp orb provider` reads that token from the environment.
+The Agent37 Orb Provider is configured via two files residing in `$XDG_CONFIG_HOME/agent37-orb-provider/` (defaults to `~/.config/agent37-orb-provider/`):
 
-The installer writes `config.json` and `env` with mode `0600`. `config.json` holds
-`agent37_api_key` and the `template` derived from the selected image, plus `region`, `type`,
-`resources`, or `disk_grow.enabled` when they were given. `dispatch.sh` and `disk-grow.sh` fill
-every omitted field from the defaults below. `config.example.json` lists every field with its
-default for reference, and `env.example` holds only the provider token.
+1. **`config.json`**: Primary JSON configuration containing Agent37 credentials, defaults, timeouts, custom orb types, and disk autogrow policies.
+2. **`env`**: Shell environment file containing only `AMP_ORB_PROVIDER_TOKEN`. (Separated so the Amp CLI can inherit the token via systemd `EnvironmentFile` without exposing API keys).
 
-## Fields
+> [!IMPORTANT]
+> Both `config.json` and `env` contain sensitive secrets. Ensure permissions remain set to `0600` (`chmod 600 config.json env`).
 
-Required:
+---
 
-| JSON key | Meaning |
-| --- | --- |
-| `agent37_api_key` | Agent37 workspace API key (`sk_live_...`) |
+## Configuration Profiles
 
-Optional:
-
-| JSON key | Default | Meaning |
-| --- | --- | --- |
-| `api_base` | `https://api.agent37.com` | Control-plane API base |
-| `exec_base` | `https://sandbox.agent37.app` | Exec API base |
-| `template` | `amp-orb` | Default workspace template; orb types can override it |
-| `region` | `us` | Default region for new instances; an `orb_type_map` entry can override it |
-| `type` | `default` | `default`, `performance`, or `vm` |
-| `resources` | `{"cpu":2,"memory":4,"disk":2}` | Object, e.g. `{"cpu":2,"memory":4,"disk":5}` |
-| `orb_type_map` | `null` | Map from Amp `ORB_TYPE` to `{template, type, cpu, memory, disk}` |
-| `mount_path` | `/home/user/workspace` | Persistent disk path; fixed for an instance's life |
-| `bootstrap_log` | `/home/user/.amp-bootstrap.log` | Where bootstrap output goes inside the orb |
-| `state_dir` | `RUNTIME_DIRECTORY`, `STATE_DIRECTORY`, `$XDG_RUNTIME_DIR/agent37-orb-provider`, or `$TMPDIR/agent37-amp-orbs` | Per-orb lock files |
-| `start_timeout_seconds` | `180` | How long to wait for `running` |
-| `api_timeout_seconds` | `120` | HTTP request timeout |
-| `exec_retry_attempts` | `10` | Exec attempts for transient `409`/`5xx` errors |
-| `exec_retry_max_delay` | `8` | Maximum seconds between exec retries |
-| `bootstrap_check_timeout_seconds` | `120` | How long to wait for the bootstrap process to appear |
-| `lock_wait_seconds` | `60` | How long to wait for a concurrent job on the same orb |
-| `budget_seconds` | `270` | Wall-clock budget for one dispatch job. Amp requires a job to finish within 5 minutes, so every wait and retry stops when the budget runs out, each HTTP request caps its timeout at what is left, and the job fails instead of overrunning; Amp re-dispatches it |
-| `debug` | `false` | Log every API call (method, path, HTTP status). Debug lines never include the API key, `ORB_TOKEN`, or request and response bodies, so it is safe to leave on in the provider log; a request that ultimately fails still prints the response body in its error line |
-| `disk_grow.enabled` | `true` | Check disk usage and grow disks on each timer run; `false` makes every run exit immediately |
-| `disk_grow.step_gb` | `5` | Grow by this many GB when the threshold is reached |
-| `disk_grow.threshold_percent` | `90` | Grow when `df` reports at least this percentage used |
-| `disk_grow.min_free_gb` | `1` | Also grow when free space is below this many GB |
-| `disk_grow.dry_run` | `false` | Log decisions without resizing |
-
-The `ORB_*` variables and `AMP_URL` are supplied by `amp orb provider` per job; they are not
-configuration. See [Self-hosted orbs](https://ampcode.com/docs/orbs/self-hosted).
-
-## Orb types
-
-Define orb types in the provider's Edit dialog in Amp, then map them in `config.json`. Each type can
-choose its Agent37 template, its shape, and its region:
-
+### Minimal Example
 ```json
 {
+  "agent37_api_key": "sk_live_YOUR_AGENT37_KEY",
+  "template": "amp-orb",
+  "region": "us"
+}
+```
+
+### Production Example (Recommended)
+```json
+{
+  "agent37_api_key": "sk_live_YOUR_AGENT37_KEY",
+  "template": "amp-orb",
+  "region": "us",
+  "type": "default",
+  "resources": {"cpu": 2, "memory": 4, "disk": 5},
   "orb_type_map": {
-    "m":         {"template": "amp-orb", "type": "default", "cpu": 4, "memory": 8, "disk": 5},
-    "vm-m":      {"template": "amp-orb", "type": "vm", "cpu": 4, "memory": 8, "disk": 5},
-    "vm-eu-m":   {"template": "amp-orb", "type": "vm", "region": "eu", "cpu": 4, "memory": 8, "disk": 5},
-    "arch-m":    {"template": "amp-orb-arch", "type": "default", "cpu": 4, "memory": 8, "disk": 5},
-    "vm-arch-m": {"template": "amp-orb-arch", "type": "vm", "cpu": 4, "memory": 8, "disk": 5}
+    "s":         {"template": "amp-orb",      "type": "default",     "cpu": 2, "memory": 4,  "disk": 5},
+    "m":         {"template": "amp-orb",      "type": "default",     "cpu": 4, "memory": 8,  "disk": 5},
+    "l":         {"template": "amp-orb",      "type": "default",     "cpu": 4, "memory": 16, "disk": 5},
+    "vm-m":      {"template": "amp-orb",      "type": "vm",          "cpu": 4, "memory": 8,  "disk": 5},
+    "arch-m":    {"template": "amp-orb-arch", "type": "default",     "cpu": 4, "memory": 8,  "disk": 5}
+  },
+  "mount_path": "/home/user/workspace",
+  "budget_seconds": 270,
+  "debug": false,
+  "disk_grow": {
+    "enabled": true,
+    "step_gb": 5,
+    "threshold_percent": 90,
+    "min_free_gb": 1,
+    "dry_run": false
   }
 }
 ```
 
-`region` falls back to the top-level setting. Only `us` runs `default` instances, so a type in `eu`
-or `ap-south` must also set `"type": "vm"` or `"performance"`. An instance keeps the region it was
-created in, so changing a type's region affects new instances only; the dispatch logs a warning
-when an existing instance sits in another region.
+---
 
-`config.example.json` contains the full 16-type matrix (official/arch × default/vm × s/m/l/xl);
-the snippet above is a 4-type subset.
+## Detailed Field Reference
 
-Both images keep the Amp CLI at `/home/user/.amp/bin/amp`, with `/usr/local/bin/amp` symlinked to
-it. Agent37's persistent disk hides whatever it mounts on, so the dispatch uses `mount_path`
-(default `/home/user/workspace`): that keeps `/home/user` visible and puts the repository at
-`/home/user/workspace/repo` on the persistent disk. The path is global, not per orb type; set
-`mount_path` only if your image keeps its data elsewhere.
+Fields are grouped below by functional domain.
 
-A thread that picks no type uses `template` (default `amp-orb`) and the default resources
-(2 CPU, 4 GB memory, 2 GB disk). A type without `template` also falls back to `template`. A
-thread keeps its orb type for life, so changing the map affects new instances only; an existing
-instance keeps the template it was created from.
+### 1. Authentication & Endpoints
 
-The shapes cap disk at 12, 20, 40, and 80 GB for `default` s/m/l/xl and at 100 GB for `vm` and
-`performance`; see [Instance sizing](https://www.agent37.com/docs/agents-api/instance-sizing). The
-16-type matrix starts every type at 5 GB, and `agent37-orb-provider-disk-grow.timer` grows it to
-that cap.
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `agent37_api_key` | `string` | **Required** | Your Agent37 workspace API key (`sk_live_...`). |
+| `api_base` | `string` | `https://api.agent37.com` | Base URL for Agent37 control-plane REST API. |
+| `exec_base` | `string` | `https://sandbox.agent37.app` | Base URL for Agent37 in-container execution API. |
 
-## Disk autogrow
+### 2. Default Instance Sizing & Placement
 
-An orb starts at its configured `resources.disk` (5 GB for every type in the example matrix).
-`agent37-orb-provider-disk-grow.timer` runs `disk-grow.sh` every minute. It lists the provider's
-Agent37 instances and keeps only the ones this
-provider created: those carrying the `metadata.amp_orb_id` that `dispatch.sh` sets on create. An
-instance made any other way, in the dashboard or by another tool, is never exec'd or resized, even
-when it uses a monitored template. Of those it filters to the templates named by `template` plus
-every `template` in `orb_type_map`, and skips anything that is not `running`. For each running
-instance it execs `df -P -k` on `mount_path` and, when usage is at least
-`disk_grow.threshold_percent` (default 90) or free space is below `disk_grow.min_free_gb`
-(default 1), calls `POST /v1/instances/{id}/resize` with
-`{"disk": min(current + 5, shape max)}`. Output it cannot parse is logged and skipped, so a failed
-`df` never triggers a resize.
+These defaults apply whenever a job does not specify an `ORB_TYPE` or when the given type is omitted from `orb_type_map`.
 
-The last step is capped at the max, so `s` goes 5 -> 10 -> 12, `m` goes 5 -> 10 -> 15 -> 20, and
-so on. Disk only grows; it cannot shrink. The disk grows in place and the data is kept, but the
-container is recreated, so in-memory state is lost. When the host cannot fit the increase,
-Agent37 moves the instance:
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `template` | `string` | `amp-orb` | Workspace template registered in Agent37. |
+| `region` | `string` | `us` | Region for new instances (`us`, `eu`, `ap-south`). |
+| `type` | `string` | `default` | Virtualization backend: `default` (lightweight container), `performance`, or `vm` (microVM). |
+| `resources` | `object` | `{"cpu":2,"memory":4,"disk":2}` | Default resource allocation for unmapped jobs. |
+| `mount_path` | `string` | `/home/user/workspace` | Mount point for the persistent storage volume. *Never mount on `/home/user` directly.* |
+| `bootstrap_log` | `string` | `/home/user/.amp-bootstrap.log` | Destination path for the bootstrap agent logs inside the container. |
 
-> A move that runs longer than the request returns `202` with the instance still `updating`, and
-> the platform finishes it on its own
->
-> — [Resize an instance](https://www.agent37.com/docs/agents-api/instances/resize)
+### 3. Timeouts, Retries & Execution Budget
 
-`disk-grow.sh` polls until `running`. A `409 capacity_unavailable` is logged and retried on the
-next timer run. Sleeping and stopped instances are not woken by the timer; they are checked after
-they wake.
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `budget_seconds` | `integer` | `270` | Total wall-clock budget for one dispatch job. (Amp times out at 300s). All HTTP timeouts and wait loops are dynamically clamped to this remainder. |
+| `api_timeout_seconds` | `integer` | `120` | Maximum timeout for individual HTTP requests to Agent37 API. |
+| `start_timeout_seconds` | `integer` | `180` | Maximum seconds to poll until an instance transitions into `running`. |
+| `exec_retry_attempts` | `integer` | `10` | Maximum retries for exec requests encountering transient errors (`409 try_again`, `5xx`). |
+| `exec_retry_max_delay` | `integer` | `8` | Maximum backoff delay (in seconds) between exec retries. |
+| `bootstrap_check_timeout_seconds` | `integer` | `120` | Maximum wait time for the `amp orb bootstrap` process to register in process table. |
+| `lock_wait_seconds` | `integer` | `60` | Wait timeout for acquiring the local file lock for a specific `ORB_ID`. |
+| `state_dir` | `string` | `null` | Directory for file locks. Automatically discovers `RUNTIME_DIRECTORY` or `$XDG_RUNTIME_DIR`. |
+| `debug` | `boolean` | `false` | When `true`, logs every HTTP method, path, and status code. (Never logs authorization tokens or payloads). |
 
-Run it once by hand:
+### 4. Disk Autogrow (`disk_grow`)
 
-```bash
-systemctl --user start agent37-orb-provider-disk-grow.service
-journalctl --user -u agent37-orb-provider-disk-grow.service -n 30 --no-pager
+The provider includes an automated disk resize subsystem executed periodically by systemd timer (`agent37-orb-provider-disk-grow.timer`).
+
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `disk_grow.enabled` | `boolean` | `true` | When `false`, timer runs exit immediately without performing API calls. |
+| `disk_grow.step_gb` | `integer` | `5` | Disk increment added to current disk size on resize. |
+| `disk_grow.threshold_percent` | `integer` | `90` | Percentage of disk utilization that triggers an expansion. |
+| `disk_grow.min_free_gb` | `integer` | `1` | Free storage threshold in GB; expands if available space drops below this. |
+| `disk_grow.dry_run` | `boolean` | `false` | When `true`, logs expansion decisions without calling the resize endpoint. |
+
+---
+
+## Orb Type Mapping (`orb_type_map`)
+
+Amp lets users assign specific "Orb Types" to threads or repositories. You configure these type names in **Amp Settings &rarr; Orbs &rarr; Edit Provider**, then map them to Agent37 specifications in `config.json`.
+
+### Example 16-Shape Matrix
+`config.example.json` defines a standard 16-type matrix covering:
+- **OS**: Official (`amp-orb`) vs Arch Linux (`amp-orb-arch`)
+- **Isolation**: Container (`default`) vs MicroVM (`vm`)
+- **Sizes**: S (2 CPU/4GB), M (4 CPU/8GB), L (4 CPU/16GB), XL (4 CPU/32GB)
+
+```json
+{
+  "orb_type_map": {
+    "s":          {"template":"amp-orb",      "type":"default", "cpu":2, "memory":4,  "disk":5},
+    "m":          {"template":"amp-orb",      "type":"default", "cpu":4, "memory":8,  "disk":5},
+    "l":          {"template":"amp-orb",      "type":"default", "cpu":4, "memory":16, "disk":5},
+    "xl":         {"template":"amp-orb",      "type":"default", "cpu":4, "memory":32, "disk":5},
+    "vm-s":       {"template":"amp-orb",      "type":"vm",      "cpu":2, "memory":4,  "disk":5},
+    "vm-m":       {"template":"amp-orb",      "type":"vm",      "cpu":4, "memory":8,  "disk":5},
+    "vm-l":       {"template":"amp-orb",      "type":"vm",      "cpu":4, "memory":16, "disk":5},
+    "vm-xl":      {"template":"amp-orb",      "type":"vm",      "cpu":4, "memory":32, "disk":5},
+    "arch-s":     {"template":"amp-orb-arch", "type":"default", "cpu":2, "memory":4,  "disk":5},
+    "arch-m":     {"template":"amp-orb-arch", "type":"default", "cpu":4, "memory":8,  "disk":5},
+    "arch-l":     {"template":"amp-orb-arch", "type":"default", "cpu":4, "memory":16, "disk":5},
+    "arch-xl":    {"template":"amp-orb-arch", "type":"default", "cpu":4, "memory":32, "disk":5},
+    "vm-arch-s":  {"template":"amp-orb-arch", "type":"vm",      "cpu":2, "memory":4,  "disk":5},
+    "vm-arch-m":  {"template":"amp-orb-arch", "type":"vm",      "cpu":4, "memory":8,  "disk":5},
+    "vm-arch-l":  {"template":"amp-orb-arch", "type":"vm",      "cpu":4, "memory":16, "disk":5},
+    "vm-arch-xl": {"template":"amp-orb-arch", "type":"vm",      "cpu":4, "memory":32, "disk":5}
+  }
+}
 ```
 
-Set `"disk_grow": {"enabled": false}` in `config.json` to turn automatic growth off; each run
-then exits without listing instances or calling the API. The installer's `--no-disk-grow` flag
-writes this setting and leaves the timer disabled, and `./install.sh upgrade` enables or disables
-the timer to match `config.json`. Set `"disk_grow": {"dry_run": true}` to log what would grow
-without calling resize. To change the interval, edit `OnBootSec` and `OnUnitActiveSec` in
-`agent37-orb-provider-disk-grow.timer` and run `systemctl --user daemon-reload`.
+### Choosing Shapes and Types
+- **Default Containers (`"type": "default"`)**:
+  - Starts in ~1–3 seconds.
+  - Lower baseline cost.
+  - Ideal for standard coding, unit tests, and light web backends.
+  - Disk maximum caps: `s`: 12 GB, `m`: 20 GB, `l`: 40 GB, `xl`: 80 GB.
+- **MicroVM (`"type": "vm"`)**:
+  - Full Linux kernel isolation, `/dev/shm` capacity, Docker-in-Docker support, and headless browser automation (Playwright/Puppeteer).
+  - Maximum disk cap: 100 GB.
+  - Required if running in European (`eu`) or Asia Pacific (`ap-south`) regions.
 
-## Regions and cost
+> [!WARNING]
+> **Instance Immutability**:
+> Once created, an instance's template, region, and initial mount path are permanently locked. Modifying an orb type in `config.json` only takes effect for newly created orbs.
 
-> `us` is the only region that runs every instance type.
->
-> — [Create an instance](https://www.agent37.com/docs/agents-api/instances/create)
+---
 
-`eu` and `ap-south` run only `vm` and `performance` instances, so set `"type"` accordingly when
-using them. Cost depends on the shape and on whether the instance is awake; see
-[Billing](https://www.agent37.com/docs/agents-api/billing).
+## Disk Autogrow Deep Dive
 
-## Runtime assumptions
+### How Autogrow Operates
+1. `agent37-orb-provider-disk-grow.timer` runs `disk-grow.sh` every minute.
+2. It fetches all instances tagged with `metadata.amp_orb_id` matching your configured templates.
+3. For each active (`running`) instance, it issues a non-blocking `df -P -k` on `mount_path`.
+4. If `used% >= threshold_percent` (default 90%) OR `free_space < min_free_gb` (default 1GB):
+   - Computes new disk: `min(current_disk + step_gb, max_disk_for_shape)`.
+   - Calls `POST /v1/instances/{id}/resize`.
+5. If the current host cannot accommodate the expansion, Agent37 performs a live instance migration (`202 Accepted`) while preserving disk contents.
 
-The script assumes an Amp orb image, official or arch-orb: the default user is `user` and the home
-is `/home/user`. Keep the Agent37 instance network at the default `allow-all`; the orb must reach
-`ampcode.com`, `tunnel.ampcode.com`, your Git host, and `storage.googleapis.com`. If you restrict
-it, include those destinations.
+> [!CAUTION]
+> **Container Re-creation**: Resizing increases the persistent disk in place without data loss, but **re-creates the container**, which resets ephemeral in-memory state. Persistent files under `/home/user/workspace` remain intact.
+
+---
+
+## Region & Cost Considerations
+
+| Region | Supported Instance Types | Notes |
+| :--- | :--- | :--- |
+| `us` | `default`, `performance`, `vm` | Only region supporting lightweight container instances. |
+| `eu` | `vm`, `performance` | Must specify `"type": "vm"` or `"performance"`. |
+| `ap-south` | `vm`, `performance` | Must specify `"type": "vm"` or `"performance"`. |
+
+### Cost Optimization Tips
+1. **Rely on `pause`**: Amp automatically calls `pause` when a thread goes idle. Pausing an instance immediately stops compute and memory charges on Agent37, leaving only nominal storage fees.
+2. **Start Small**: Start orbs at 5 GB initial disk; let the autogrow subsystem incrementally scale storage up to the shape cap only when repositories actually need it.

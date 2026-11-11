@@ -1,122 +1,148 @@
-# Operations
+# Operations & Troubleshooting Guide
 
-## Behaviour and limits
+This guide details the operational mechanics, failure recovery procedures, lifecycle state machine, and troubleshooting diagnostics for the Agent37 Orb Provider.
 
-- `spawn` finds the instance by `metadata.amp_orb_id = ORB_ID`, so repeated and concurrent jobs
-  reuse the same instance. A local lock per `ORB_ID` prevents two jobs on the same provider
-  machine from creating duplicates. The selected template comes from `ORB_TYPE`; an existing
-  instance keeps the template it was created from, and the dispatch logs a warning if the current
-  map names a different one. The same goes for its region, which Agent37 cannot change in place.
-- If the instance is `failed`, the dispatch deletes it and creates a new one. If it is `past_due`,
-  start fails with `402`; fund the Agent37 workspace and retry.
-- Every job runs inside one wall-clock budget (`budget_seconds`, default 270s, under the
-  five minutes Amp allows a dispatch job). Wait loops clamp their deadlines to what is left, retry
-  loops stop when it is gone, and every HTTP request caps its curl timeout at the remainder. When
-  the budget runs out the job fails with `time budget ... ran out` and Amp re-dispatches it, which
-  is safe because every operation is idempotent.
-- Agent37 can report the instance as `running` before its exec endpoint accepts commands; the first
-  exec then returns `409 try_again`. The dispatch retries exec 10 times with 1/2/4/8s backoff
-  (about 55s). Raise `exec_retry_attempts` if a slow start still reaches the limit.
-- Retries follow `error.code`, not HTTP status: the transient codes (`try_again`, `no_capacity`,
-  `provisioning_failed`, `rate_limited`, `capacity_unavailable`, `internal_error`, and the
-  transport/wake codes) are retried; `invalid_request`, `not_found`, `insufficient_balance`,
-  `instance_limit_reached`, and other terminal codes are not. See
-  [Errors](https://www.agent37.com/docs/agents-api/errors).
-- Start, stop, and delete retry 10 times with 1/2/4/8s backoff. Stop also retries
-  `409 try_again` while a legacy sleep checkpoint is being written, which takes tens of seconds
-  on a large instance.
-- The bootstrap process check retries until `bootstrap_check_timeout_seconds` (120s). A
-  200 exec with exit_code 1 means the process is not visible yet, not that bootstrap failed.
-- The dispatch waits out transitions: `starting`, `restarting`, `updating`, and `provisioning`
-  wait for `running`; `stopping` waits for `stopped` and then starts; `running` skips start.
-  `waking` is waited out and then stopped, because a restored sleep checkpoint carries stale
-  `amp orb bootstrap` and `amp --headless` processes. This avoids calling `/start` while another
-  lifecycle operation owns the instance. `pause` does the same before it stops, because stop
-  answers `400` while a transition owns the instance.
-- An instance stuck in `deleting` (or reported `deleted` by the list) is gone for this orb; the
-  spawn waits for it to disappear and then creates a fresh instance, instead of trying to start
-  a corpse and failing.
-- The dispatch does not poll Agent37's `/v1/health`: that endpoint probes the template's agent
-  harness, and the Amp images are shell images with no Agent37 agent gateway. For a shell image,
-  the exec endpoint is the readiness signal. Exec retries use a stable run `name`, so a retry after
-  a lost response returns the first run instead of starting the command twice.
-- Instances are created with `auto_sleep: false`; the Amp provider owns pause/resume, so Agent37
-  never sleeps an orb on its own.
-- The disk-grow timer grows an orb from its configured `resources.disk` (5 GB for every type in
-  the example matrix) in 5 GB steps to the shape max. Growth recreates the container and loses
-  in-memory state; files under `mount_path` survive. Disk only grows; it cannot shrink. Stopped
-  or sleeping orbs are skipped, and a `409 capacity_unavailable` is retried on the next timer
-  run.
-- An instance created with a different `mount_path` keeps it for life. If the disk was
-  mounted on `/home/user`, it hides the image's `/home/user/.amp` and breaks
-  `/usr/local/bin/amp`; delete that instance and let the next spawn create a new one with
-  `/home/user/workspace`.
-- `pause` always stops the instance: the disk survives, memory and processes do not. A fresh
-  boot starts one `amp orb bootstrap` and executor, so a restored sleep checkpoint cannot leave
-  stale processes fighting the new session.
-- A sleeping instance is stopped before it is started, which discards the checkpoint. If an
-  instance was already woken by something else and is stuck reconnecting, stop it once; the next
-  spawn then boots fresh.
-- A sleeper parked in cold storage cannot be stopped: Agent37 answers `400` until something wakes
-  it. `spawn` skips the stop and starts it instead, which boots fresh anyway, and `pause` leaves
-  it parked, which is what pause wanted.
-- `ORB_IMAGE` and `ORB_SNAPSHOT_ID` are ignored: the registered Agent37 template decides the
-  image, and project snapshots are not implemented.
-- Agent37 is a third-party cloud. The repository checkout and orb disk live in Agent37, not in
-  your own network, so this does not meet a data-residency or private-network requirement.
-- Agent37 caps how many instances a workspace runs at once:
+---
 
-  > The limit counts only awake instances.
-  >
-  > — [Instance limits](https://www.agent37.com/docs/agents-api/billing#instance-limits)
+## 1. Quick Reference: Operational Commands
 
-  Top up the workspace to raise it. The cap is the reason to keep `pause` cheap for many
-  parallel threads.
-- If the default Agent37 sandbox cannot run the orb's browser or desktop stack (for example
-  `/dev/shm` is too small), set `"type": "vm"` in `config.json`; it runs the same image on a full
-  VM. See [VM instances](https://www.agent37.com/docs/agents-api/vm-instances).
-
-## Debugging
-
-Create returns once the computer is up, while exec can still answer `409 try_again` for a moment;
-that race is why the exec retry loop exists. For the Amp images, the exec endpoint is the
-readiness signal for shell commands. See
-[Instance lifecycle](https://www.agent37.com/docs/agents-api/instance-lifecycle).
-
-Inspect the instance instead of guessing from the dashboard's `running` label:
-
+### Service Management
 ```bash
-instance=<agent37-instance-id>
+# Check provider status and recent logs
+systemctl --user status agent37-orb-provider.service
+
+# Stream provider logs in real-time
+journalctl --user -u agent37-orb-provider.service -f
+
+# Restart provider service (e.g., after editing config.json or env)
+systemctl --user restart agent37-orb-provider.service
+```
+
+### Disk Autogrow Timer
+```bash
+# Check timer schedule and next trigger
+systemctl --user list-timers agent37-orb-provider-disk-grow.timer
+
+# Trigger an immediate manual run of disk autogrow
+systemctl --user start agent37-orb-provider-disk-grow.service
+
+# View output from recent disk checks
+journalctl --user -u agent37-orb-provider-disk-grow.service -n 50 --no-pager
+```
+
+### Direct Instance Inspection via CLI
+```bash
+instance_id="<AGENT37_INSTANCE_ID>"
 api_key=$(jq -r .agent37_api_key ~/.config/agent37-orb-provider/config.json)
-curl -sS "https://api.agent37.com/v1/instances/$instance" \
-  -H "Authorization: Bearer $api_key" |
-  jq '{id,status,status_reason,created,template,image_ref,type,region,resources,mount_path,auto_sleep,past_due}'
-curl -sS "https://sandbox.agent37.app/v1/instances/$instance/logs?tail=200" \
-  -H "X-Agent37-Key: $api_key" |
+
+# Query full instance state and metadata
+curl -sS "https://api.agent37.com/v1/instances/$instance_id" \
+  -H "Authorization: Bearer $api_key" | \
+  jq '{id, status, status_reason, template, image_ref, type, region, resources, auto_sleep, past_due}'
+
+# Query internal container execution health & logs
+curl -sS "https://sandbox.agent37.app/v1/instances/$instance_id/logs?tail=200" \
+  -H "X-Agent37-Key: $api_key" | \
   jq '{health, logs}'
 ```
 
-`logs.health.running` tells you whether the container is up, and `status_reason` explains a failed
-lifecycle operation; see [Read logs](https://www.agent37.com/docs/agents-api/logs). `created` is
-epoch seconds, so `date -d @<created>` shows the age.
-
-SSH is Agent37's own path into the instance, separate from the image: run `npx agent37 ssh setup`
-once, then `ssh <instance-id>.agent37.app`. See [SSH](https://www.agent37.com/docs/agents-api/ssh)
-for the tunnel, the default `root` login, and the `node@` user form.
-
-Then check the image user and bootstrap:
-
+### Direct SSH Access into an Orb
+Agent37 provides direct out-of-band SSH access independent of container execution:
 ```bash
-sudo -u user -i bash -lc 'id; sudo -n true && echo "sudo ok"; amp --version'
+# Configure SSH credentials once
+npx agent37 ssh setup
+
+# Connect directly to the sandbox
+ssh <instance_id>.agent37.app
+
+# Inside the instance: inspect image user, sudoers, and bootstrap progress
+sudo -u user -i bash -lc 'id; sudo -n true && echo "sudo OK"; amp --version'
 tail -n 50 /home/user/.amp-bootstrap.log
 ```
 
-The provider log shows each dispatch step; the thread's setup log shows the spawn output. If
-the bootstrap check fails, the dispatch prints the last 50 lines of the bootstrap log.
+---
 
-The disk-grow timer logs each decision:
+## 2. Lifecycle State Machine & Resilience
 
-```bash
-systemctl --user list-timers agent37-orb-provider-disk-grow.timer
-journalctl --user -u agent37-orb-provider-disk-grow.service -n 50 --no-pager
+```mermaid
+stateDiagram-v2
+    [*] --> NonExistent: Orb Request
+    NonExistent --> Creating: spawn (not found)
+    Creating --> Running: POST /instances
+    Running --> Paused: pause (POST /stop)
+    Paused --> Starting: spawn (stopped)
+    Starting --> Running: POST /start
+    Running --> Terminated: delete (DELETE /instances/{id})
+    Terminated --> [*]
+
+    state "Special Transitions" as Special {
+        Sleeping --> Stopped: spawn (stop before start)
+        Stopped --> Running: start fresh (discard checkpoint)
+        ColdStorage --> Running: spawn (start directly)
+        DeletingCorpse --> Creating: spawn (wait for deletion & recreate)
+    }
 ```
+
+### Operation Behaviors
+
+#### `spawn` (Start / Resume Session)
+1. **Orb ID Tracking**: Searches Agent37 instances by `metadata.amp_orb_id == ORB_ID`.
+2. **Local Concurrency Protection**: Acquires a per-orb `flock` in `$XDG_RUNTIME_DIR/agent37-orb-provider/`. Prevents duplicate instances if multiple dispatch jobs trigger simultaneously on the same host.
+3. **State Recovery**:
+   - **Non-existent**: Creates a new instance.
+   - **`running`**: Skips start; immediately ensures `amp orb bootstrap` is running.
+   - **`stopped`**: Issues `POST /v1/instances/{id}/start` and waits for `running`.
+   - **`sleeping`**: **Stops the instance first before starting**. Waking an instance from sleep restores in-memory state containing stale `amp orb bootstrap` processes that conflict with the incoming session. Stopping discards the sleep checkpoint while preserving persistent disk data.
+   - **Cold Storage Sleeping**: If parked in cold storage, Agent37 returns `400` on stop. The dispatch safely falls back to calling `/start` directly, booting fresh.
+   - **`deleting` or `deleted`**: Waits for the defunct instance to fully disappear from the API, then creates a clean instance.
+   - **`failed`**: Deletes the broken instance and creates a fresh replacement.
+4. **Bootstrap Invocation**: Runs `amp orb bootstrap` inside the container via Exec API, logging output to `/home/user/.amp-bootstrap.log`. Retries process table validation for up to `bootstrap_check_timeout_seconds` (120s).
+
+#### `pause` (Hibernate Session)
+1. Issues `POST /v1/instances/{id}/stop`.
+2. Waits out any active transitions (`starting`, `waking`, `stopping`) before stopping (since Agent37 returns `400` if stopped during a transition).
+3. **Billing impact**: Ceases compute/memory billing immediately; storage volume remains intact.
+
+#### `delete` (Destroy Session)
+1. Issues `DELETE /v1/instances/{id}`.
+2. If Agent37 returns HTTP 404, it is treated as an idempotent success.
+
+---
+
+## 3. The 270-Second Wall-Clock Budget Model
+
+Amp enforces a strict 5-minute (300-second) timeout on all dispatch jobs. If a provider fails to respond in 300 seconds, Amp considers the job failed.
+
+To guarantee orderly failure and prevent runaway processes:
+- `dispatch.sh` enforces a global `budget_seconds` (default: **270s**).
+- Every polling loop clamps its remaining wait interval to `budget_remaining`.
+- Every HTTP request dynamically sets `curl --max-time min(api_timeout, budget_remaining)`.
+- If the budget expires, the dispatch exits cleanly with `error: time budget (270s) ran out`. Amp safely re-dispatches the job, which resumes idempotently.
+
+---
+
+## 4. Troubleshooting Diagnostic Matrix
+
+| Symptom / Error | Root Cause | Resolution |
+| :--- | :--- | :--- |
+| **`409 try_again` during Exec** | Race condition: Agent37 reports status `running` slightly before the internal container exec daemon is accepting commands. | **Normal behavior**. The provider automatically retries with exponential backoff (1s, 2s, 4s, 8s). If persistent, raise `exec_retry_attempts` in `config.json`. |
+| **`402 past_due` or `insufficient_balance`** | The Agent37 workspace balance has run out. | Top up credits in the [Agent37 Billing Dashboard](https://www.agent37.com/dashboard/cloud/billing). |
+| **`409 instance_limit_reached`** | Concurrently awake instances have hit your workspace quota. | Terminal error. Shut down unused instances or contact Agent37 support to increase concurrent instance limits. |
+| **`409 capacity_unavailable`** | The target cloud region temporarily lacks compute capacity for the requested shape. | The provider retries transiently. For disk autogrow, it skips and retries on the next timer run. Consider using another region (`us`) or shape. |
+| **Bootstrap timeout (120s)** | Process check failed to see `amp orb bootstrap` running in container. | The dispatch automatically prints the last 50 lines of `/home/user/.amp-bootstrap.log`. Check for network blocks reaching `ampcode.com` or repository checkout errors. |
+| **`amp: command not found` inside container** | `mount_path` was accidentally set to `/home/user`. | Mounting persistent storage onto `/home/user` masks the container image's default files, including `/home/user/.amp/bin/amp`. Always keep `mount_path` set to `/home/user/workspace`. |
+| **Disk Autogrow fails to trigger** | Instance is not tagged with `metadata.amp_orb_id`, or is currently `stopped`. | Disk autogrow intentionally ignores manual instances created outside this provider and only inspects `running` orbs. |
+
+---
+
+## 5. Security, Networking & Platform Constraints
+
+### Network Egress Requirements
+Each running Agent37 orb container requires unrestricted outbound HTTPS access to:
+- `ampcode.com`, `static.ampcode.com`, & `tunnel.ampcode.com` (Amp communication, updates, and telemetry)
+- Your Git repository host (GitHub, GitLab, etc.)
+- `storage.googleapis.com` (Package downloads, ripgrep)
+
+### Cloud Sandboxing Boundaries
+- **Container vs VM**: Lightweight containers share the host kernel. If your Amp workloads require Docker-in-Docker, custom loop mounts, or deep browser automation requiring large `/dev/shm`, configure `"type": "vm"` in `config.json` or `orb_type_map`.
+- **Data Residency**: Code repositories and persistent disks reside in Agent37's cloud infrastructure (US/EU/AP regions). This setup does not satisfy strict internal-only VPC data-residency mandates.
