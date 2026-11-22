@@ -77,7 +77,7 @@ When modifying provider logic, verify against the following test scenarios:
 
 ### Installer (`install.sh`)
 - [ ] **Template Validation**: Automatically creates missing templates; patches official `amp-orb` missing the `sleep infinity` entrypoint.
-- [ ] **Idempotent Upgrade**: `./install.sh upgrade` updates scripts and systemd units while leaving `config.json` and `env` intact.
+- [ ] **Idempotent Upgrade**: On an existing installation, `./install.sh install` asks only for missing setup values. A second run skips the completed prompts. With `--non-interactive`, explicit configuration options update their settings and omitted options keep their saved values.
 - [ ] **Graceful Uninstall**: `./install.sh uninstall -y` stops services, removes units and configurations, and disables user linger if originally enabled.
 
 ---

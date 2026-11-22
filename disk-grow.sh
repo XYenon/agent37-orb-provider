@@ -182,6 +182,8 @@ grow_disk() {
 		;;
 	202)
 		log "resize accepted with 202; polling $id"
+		exec {ORB_LOCK_FD}>&-
+		lock_deadline=''
 		poll_running "$id" || true
 		;;
 	*)
@@ -191,9 +193,9 @@ grow_disk() {
 	esac
 }
 
-check_instance() {
-	local id=$1 status=$2 type=$3 cpu=$4 memory=$5 disk=$6 max line used avail capacity used_percent min_free_kb
-	local check_name
+check_instance() (
+	local id=$1 status=$2 type=$3 cpu=$4 memory=$5 disk=$6 orb=$7 max line used avail capacity used_percent min_free_kb
+	local check_name lock_deadline
 	check_name="disk-grow-df-$id-$(date +%s)"
 	if [ "$status" != running ]; then
 		debug "skip $id: status $status"
@@ -206,6 +208,20 @@ check_instance() {
 	max=$(shape_max "$type" "$cpu" "$memory")
 	if [ "$disk" -ge "$max" ]; then
 		debug "skip $id: disk ${disk}G is at the ${max}G shape max"
+		return 0
+	fi
+	lock_deadline=$(orb_lock_deadline) || die 'cannot read disk grow lock clock'
+	try_orb_lock "$orb" || {
+		[ "$?" = 1 ] || return 1
+		log "skip $id: Orb lock busy"
+		return 0
+	}
+	# Exec can wake a sleeping instance. Recheck under the Orb lock before df.
+	api GET "/v1/instances/$id"
+	if [ "$HTTP_STATUS" != 200 ] || ! jq -e --arg orb "$orb" --argjson disk "$disk" '
+		.status == "running" and .metadata.amp_orb_id == $orb and .resources.disk == $disk
+	' <<<"$HTTP_BODY" >/dev/null; then
+		log "skip $id: instance changed before disk check"
 		return 0
 	fi
 	if ! retry_exec "$id" "df -P -k $(shell_quote "$CFG_MOUNT_PATH") | tail -n 1" "$check_name"; then
@@ -235,7 +251,7 @@ check_instance() {
 	else
 		debug "$id ${used_percent}% used, ${avail} KB free, disk ${disk}G; ok"
 	fi
-}
+)
 
 main() {
 	command -v curl >/dev/null 2>&1 || die 'curl is required'
@@ -284,7 +300,7 @@ main() {
 			debug "skip $id: template $template is not monitored"
 			continue
 		fi
-		check_instance "$id" "$status" "$type" "$cpu" "$memory" "$disk"
+		check_instance "$id" "$status" "$type" "$cpu" "$memory" "$disk" "$orb_id"
 		count=$((count + 1))
 	done < <(
 		jq -r --arg templates "$templates" '

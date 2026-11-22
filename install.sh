@@ -3,7 +3,7 @@
 #
 # Usage:
 #   ./install.sh [install] [options]
-#   ./install.sh upgrade
+#   ./install.sh upgrade  (alias for install)
 #   ./install.sh uninstall [options]
 #
 # Run ./install.sh --help for the full option list.
@@ -30,8 +30,10 @@ ARCH_IMAGE_REF=${AGENT37_ARCH_IMAGE_REF:-ghcr.io/xyenon/arch-orb:latest}
 SERVICE=agent37-orb-provider.service
 DISK_SERVICE=agent37-orb-provider-disk-grow.service
 DISK_TIMER=agent37-orb-provider-disk-grow.timer
-UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER")
-SCRIPTS=(common.sh dispatch.sh disk-grow.sh)
+CLEANUP_SERVICE=agent37-orb-provider-cleanup.service
+CLEANUP_TIMER=agent37-orb-provider-cleanup.timer
+UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER" "$CLEANUP_SERVICE" "$CLEANUP_TIMER")
+SCRIPTS=(common.sh dispatch.sh disk-grow.sh cleanup.sh)
 ENV_EXAMPLE=''
 
 USER_NAME=${USER:-$(id -un)}
@@ -49,6 +51,7 @@ region=''
 type=''
 resources=''
 resources_json='null'
+write_template=1
 # Set only when the user supplies a value (flag or prompt); the installer
 # leaves values they did not choose out of config.json.
 region_given=0
@@ -56,6 +59,13 @@ type_given=0
 resources_given=0
 disk_grow=1
 disk_grow_given=0
+archive_cleanup=1
+archive_cleanup_given=0
+cleanup_mode=''
+m2m_client_id=''
+m2m_client_secret=${AMP_M2M_CLIENT_SECRET:-}
+unset AMP_M2M_CLIENT_SECRET
+config_updated=0
 install_amp=1
 install_amp_given=0
 non_interactive=0
@@ -90,7 +100,7 @@ usage() {
 	cat <<'EOF'
 Usage:
   ./install.sh [install] [options]   Install, or upgrade an existing installation
-  ./install.sh upgrade               Update files without changing configuration
+  ./install.sh upgrade [options]     Alias for install
   ./install.sh uninstall [options]   Stop and remove the installation
 
 Install options:
@@ -102,6 +112,10 @@ Install options:
   --resources SHAPE      Default CPU:MEMORY:DISK, e.g. 4:8:5
   --disk-grow            Grow orb disks automatically (default)
   --no-disk-grow         Do not grow orb disks automatically
+  --cleanup              Reclaim archived sandboxes automatically (default)
+  --no-cleanup           Do not reclaim archived sandboxes automatically
+  --cleanup-mode MODE    Personal or workspace authentication (personal/workspace)
+  --m2m-client-id ID     Workspace M2M client ID; set AMP_M2M_CLIENT_SECRET in the environment
   --no-install-amp       Do not install the Amp CLI when it is missing (default: install)
   --non-interactive      Do not prompt; fail if required values are missing
 
@@ -113,15 +127,17 @@ Uninstall options:
 Examples:
   ./install.sh install
   ./install.sh install --token aop_live_... --api-key sk_live_... --non-interactive
-  ./install.sh upgrade
   ./install.sh uninstall --yes
 EOF
 }
 
 if [ $# -gt 0 ]; then
 	case "$1" in
-	install | upgrade | uninstall)
-		action=$1
+	install | upgrade)
+		shift
+		;;
+	uninstall)
+		action=uninstall
 		shift
 		;;
 	-h | --help | help)
@@ -138,23 +154,25 @@ fi
 # --api-key lands in api_key; the value is kept as given.
 parse_config_option() {
 	local name=${1#--}
-	printf -v "${name//-/_}" '%s' "$2"
-	if [ -n "$2" ]; then
-		case "$name" in
-		region | type | resources) printf -v "${name}_given" 1 ;;
-		esac
+	[ -n "$2" ] || die "--$name requires a nonempty value"
+	if [ "$name" = cleanup-mode ] && [ "$2" != personal ] && [ "$2" != workspace ]; then
+		die '--cleanup-mode must be personal or workspace'
 	fi
+	printf -v "${name//-/_}" '%s' "$2"
+	case "$name" in
+	region | type | resources) printf -v "${name}_given" 1 ;;
+	esac
 	config_option_seen=1
 }
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--token | --api-key | --image | --region | --type | --resources)
-		[ $# -ge 2 ] || die "$1 requires a value"
+	--token | --api-key | --image | --region | --type | --resources | --cleanup-mode | --m2m-client-id)
+		[ $# -ge 2 ] && [[ "$2" != --* ]] || die "$1 requires a value"
 		parse_config_option "$1" "$2"
 		shift 2
 		;;
-	--token=* | --api-key=* | --image=* | --region=* | --type=* | --resources=*)
+	--token=* | --api-key=* | --image=* | --region=* | --type=* | --resources=* | --cleanup-mode=* | --m2m-client-id=*)
 		parse_config_option "${1%%=*}" "${1#*=}"
 		shift
 		;;
@@ -167,6 +185,13 @@ while [ $# -gt 0 ]; do
 	--no-disk-grow)
 		disk_grow=0
 		disk_grow_given=1
+		config_option_seen=1
+		shift
+		;;
+	--cleanup | --no-cleanup)
+		archive_cleanup=1
+		if [ "$1" = --no-cleanup ]; then archive_cleanup=0; fi
+		archive_cleanup_given=1
 		config_option_seen=1
 		shift
 		;;
@@ -209,10 +234,6 @@ else
 	if [ "$assume_yes" = 1 ] || [ "$keep_config" = 1 ] || [ "$keep_linger" = 1 ]; then
 		die "--yes, --keep-config, and --keep-linger are only valid with uninstall"
 	fi
-fi
-
-if [ "$action" = upgrade ] && [ "$config_option_seen" = 1 ]; then
-	die "upgrade only updates files; edit config.json and env to change configuration"
 fi
 
 resolve_paths() {
@@ -319,7 +340,7 @@ prompt_value() {
 	if [ -n "$default" ]; then
 		printf '%s [%s]: ' "$label" "$default" >&2
 	else
-		printf '%s [none]: ' "$label" >&2
+		printf '%s: ' "$label" >&2
 	fi
 	IFS= read -r value </dev/tty || die "aborted"
 	if [ -n "$value" ]; then
@@ -367,11 +388,7 @@ require_no_whitespace() { # <label> <value>
 	esac
 }
 
-validate_config() {
-	[ -n "$token" ] || die "the Amp provider token is required"
-	require_no_whitespace "Amp provider token" "$token"
-	[ -n "$api_key" ] || die "the Agent37 API key is required"
-	require_no_whitespace "Agent37 API key" "$api_key"
+validate_instance_config() {
 	case "$template" in
 	*[!A-Za-z0-9._-]*) die "template contains invalid characters: $template" ;;
 	esac
@@ -468,16 +485,80 @@ patch_template_now() {
 	esac
 }
 
+# Follow EnvironmentFile quoting and continuations without evaluating values.
+env_value_present() {
+	[ -r "$ENV_FILE" ] || return 1
+	awk -v name="$1" '
+		!state {
+			sub(/^[ \t\r]+/, "")
+			if ($0 ~ /^[#;]/) state = "comment"
+			else {
+				eq = index($0, "=")
+				if (!eq) next
+				key = substr($0, 1, eq - 1)
+				sub(/[ \t\r]+$/, "", key)
+				$0 = substr($0, eq + 1)
+				state = "leading"
+				nonempty = 0
+			}
+		}
+		{
+			line = $0 "\n"
+			for (i = 1; i <= length(line); i++) {
+				c = substr(line, i, 1)
+				if (state == "comment") {
+					if (c == "\\") i++
+					else if (c == "\n") state = ""
+				} else if (state == "quoted") {
+					if (c == quote) state = "leading"
+					else if (quote == "\"" && c == "\\") {
+						if (substr(line, ++i, 1) != "\n") nonempty = 1
+					} else nonempty = 1
+				} else if (c == "\n") {
+					if (key == name) found = nonempty
+					state = ""
+				} else if (state == "leading" && (c == "\047" || c == "\"")) {
+					quote = c
+					state = "quoted"
+				} else if (c == "\\") {
+					state = "value"
+					if (substr(line, ++i, 1) != "\n") nonempty = 1
+				} else if (c !~ /[ \t\r]/) {
+					state = "value"
+					nonempty = 1
+				}
+			}
+		}
+		END { exit !found }
+	' "$ENV_FILE"
+}
+
 load_existing_config() {
-	api_key=$(jq -r '.agent37_api_key // ""' "$CONFIG_FILE" 2>/dev/null) ||
-		die "cannot read configuration from $CONFIG_FILE"
-	[ -n "$api_key" ] || die "agent37_api_key is missing from $CONFIG_FILE"
-	template=$(jq -r '.template // "amp-orb"' "$CONFIG_FILE" 2>/dev/null) ||
-		die "cannot read template from $CONFIG_FILE"
-	case "$template" in
-	amp-orb-arch) image=arch ;;
-	*) image=official ;;
-	esac
+	local interactive=$1
+	local -a saved
+	mapfile -t saved < <(jq -r '[.agent37_api_key, .template, .region, .type,
+		(.resources | if . == null then null else tojson end), .disk_grow.enabled,
+		.cleanup.enabled, .cleanup.mode, .cleanup.m2m_client_id]
+		| .[] | if . == null then "" else . end' "$CONFIG_FILE")
+	[ "${#saved[@]}" = 9 ] || die "cannot read configuration from $CONFIG_FILE"
+	api_key=${api_key:-${saved[0]}}
+	if [ -z "$image" ]; then
+		template=${saved[1]}
+		if [ "$interactive" = 0 ]; then write_template=0; fi
+		case "$template" in
+		amp-orb-arch) image=arch ;;
+		?*) image=official ;;
+		esac
+	fi
+	region=${region:-${saved[2]}}
+	type=${type:-${saved[3]}}
+	resources=${resources:-${saved[4]}}
+	disk_configured=${saved[5]}
+	cleanup_configured=${saved[6]}
+	if [ "$archive_cleanup_given" = 0 ] && [ "$cleanup_configured" = false ]; then archive_cleanup=0; fi
+	saved_cleanup_mode=${saved[7]}
+	cleanup_mode=${cleanup_mode:-$saved_cleanup_mode}
+	m2m_client_id=${m2m_client_id:-${saved[8]}}
 }
 
 check_template() {
@@ -517,12 +598,69 @@ check_template() {
 	fi
 }
 
-gather_config() {
-	local missing='' interactive=0
-	if [ "$non_interactive" = 0 ] && has_terminal; then
-		interactive=1
+gather_cleanup_config() {
+	local interactive=$1 saved_cleanup_mode=$2 m2m_supplied=$3 amp_cli accounts
+	while [ "$interactive" = 1 ] && [ -z "$cleanup_mode" ]; do
+		prompt_value "Amp provider mode (personal/workspace)" "" cleanup_mode || true
+		case "$cleanup_mode" in
+		personal | workspace) ;;
+		*) printf 'Please enter personal or workspace.\n' >&2; cleanup_mode='' ;;
+		esac
+	done
+	if [ "$m2m_supplied" = 1 ] && [ "$cleanup_mode" != workspace ]; then
+		die 'M2M credentials require --cleanup-mode workspace'
 	fi
-	if [ -z "$token" ]; then
+	if [ "$cleanup_mode" = workspace ]; then
+		local missing_secret=0
+		if [ -z "$m2m_client_secret" ] && { [ ! -f "$CONFIG_FILE" ] || ! env_value_present AMP_M2M_CLIENT_SECRET; }; then
+			missing_secret=1
+		fi
+		if [ "$interactive" = 1 ] && { [ -z "$m2m_client_id" ] || [ "$missing_secret" = 1 ]; }; then
+			log 'Use an Amp workspace M2M client with the amp.api:threads.meta:read scope.'
+			while [ -z "$m2m_client_id" ]; do
+				prompt_value 'Amp M2M client ID' '' m2m_client_id || printf 'Value cannot be empty.\n' >&2
+			done
+			if [ "$missing_secret" = 1 ]; then
+				prompt_secret 'Amp M2M client secret' m2m_client_secret
+			fi
+		fi
+		[ -n "$m2m_client_id" ] && { [ "$missing_secret" = 0 ] || [ -n "$m2m_client_secret" ]; } ||
+			die 'workspace cleanup requires --m2m-client-id and AMP_M2M_CLIENT_SECRET'
+		require_no_whitespace 'Amp M2M client ID' "$m2m_client_id"
+		return
+	fi
+	[ "$cleanup_mode" = personal ] && [ "$saved_cleanup_mode" != personal ] || return 0
+	amp_cli=$HOME_DIR/.local/bin/amp
+	if [ ! -x "$amp_cli" ]; then
+		amp_cli=$(type -P amp) || die 'the Amp CLI was not found'
+	fi
+	local amp_base=https://ampcode.com
+	if [ -f "$CONFIG_FILE" ]; then
+		amp_base=$(jq -r '.cleanup.amp_base // "https://ampcode.com"' "$CONFIG_FILE") ||
+			die "cannot read the Amp origin from $CONFIG_FILE"
+	fi
+	local -a amp_account=(env -u AMP_API_KEY "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME"
+		"AMP_URL=${amp_base%/}" "$amp_cli")
+	local -a search=("${amp_account[@]}" threads search 'author:me' --limit 1 --json)
+	accounts=$("${amp_account[@]}" account list --json </dev/null) || die 'cannot check saved Amp accounts'
+	jq -e '(.accounts | type) == "array"' <<<"$accounts" >/dev/null || die 'invalid Amp account list'
+	if ! jq -e '.accounts | length > 0' <<<"$accounts" >/dev/null ||
+		! "${search[@]}" </dev/null >/dev/null 2>&1; then
+		[ "$interactive" = 1 ] || die 'run amp login as the provider user before installing with --cleanup-mode personal'
+		log 'Sign in to the Amp account that owns the personal provider.'
+		"${amp_account[@]}" login </dev/tty >/dev/tty 2>&1 || die 'Amp login failed'
+		"${search[@]}" </dev/null >/dev/null ||
+			die 'the Amp account could not search threads after login'
+	fi
+}
+
+gather_config() {
+	local interactive=$1 existing=$2 missing='' disk_configured='' cleanup_configured='' saved_cleanup_mode=''
+	local cleanup_auth_given=0 m2m_supplied=0
+	if [ -n "$m2m_client_id$m2m_client_secret" ]; then m2m_supplied=1; fi
+	if [ -n "$cleanup_mode" ] || [ "$m2m_supplied" = 1 ]; then cleanup_auth_given=1; fi
+	if [ "$existing" = 1 ]; then load_existing_config "$interactive"; fi
+	if [ -z "$token" ] && { [ "$existing" = 0 ] || ! env_value_present AMP_ORB_PROVIDER_TOKEN; }; then
 		if [ "$interactive" = 1 ]; then
 			prompt_secret "Amp provider token (aop_live_...)" token
 		else
@@ -539,56 +677,92 @@ gather_config() {
 	if [ -n "$missing" ]; then
 		die "missing required configuration:$missing; pass --token/--api-key or run interactively"
 	fi
-	if [ -z "$image" ]; then
-		if [ "$interactive" = 1 ]; then
-			prompt_value "Amp orb image (official/arch)" "official" image || true
-		else
-			image=official
-		fi
+	gather_instance_config "$interactive" "$existing" "$disk_configured"
+	if [ -n "$token" ]; then require_no_whitespace 'Amp provider token' "$token"; fi
+	require_no_whitespace 'Agent37 API key' "$api_key"
+	validate_instance_config
+	if [ "$interactive" = 1 ] && [ "$archive_cleanup_given" = 0 ] && [ -z "$cleanup_configured" ]; then
+		prompt_yes_no 'Reclaim archived sandboxes automatically? (y/n)' Y archive_cleanup || true
+		archive_cleanup_given=1
 	fi
-	case "$image" in
-	arch) template=amp-orb-arch ;;
-	*) template=amp-orb ;;
-	esac
-	if [ -z "$region" ]; then
+	if [ "$archive_cleanup" = 0 ]; then
+		[ "$cleanup_auth_given" = 0 ] || die 'cleanup must be enabled to configure its authentication'
+	elif [ "$interactive" = 1 ] || [ "$archive_cleanup_given" = 1 ] || [ "$cleanup_auth_given" = 1 ]; then
+		gather_cleanup_config "$interactive" "$saved_cleanup_mode" "$m2m_supplied"
+		return
+	fi
+	cleanup_mode=''
+}
+
+gather_instance_config() {
+	local interactive=$1 save_defaults=$2 disk_configured=$3
+	if [ -z "$template" ]; then
+		if [ -z "$image" ] && [ "$interactive" = 1 ]; then
+			prompt_value "Amp orb image (official/arch)" "official" image || true
+		fi
+		image=${image:-official}
+		case "$image" in
+		arch) template=amp-orb-arch ;;
+		*) template=amp-orb ;;
+		esac
+	fi
+	if [ -z "$region" ] && [ "$region_given" = 0 ]; then
 		if [ "$interactive" = 1 ]; then
-			if prompt_value "Agent37 region" "us" region; then
+			if prompt_value "Agent37 region" "us" region || [ "$save_defaults" = 1 ]; then
 				region_given=1
 			fi
 		else
 			region=us
 		fi
 	fi
-	if [ -z "$type" ] && [ "$interactive" = 1 ]; then
-		if prompt_value "Default instance type (default/performance/vm)" "default" type; then
+	if [ -z "$type" ] && [ "$type_given" = 0 ] && [ "$interactive" = 1 ]; then
+		if prompt_value "Default instance type (default/performance/vm)" "default" type || [ "$save_defaults" = 1 ]; then
 			type_given=1
 		fi
 	fi
-	if [ -z "$resources" ] && [ "$interactive" = 1 ]; then
-		if prompt_value "Default resources CPU:MEMORY:DISK (e.g. 4:8:5)" "2:4:2" resources; then
+	if [ -z "$resources" ] && [ "$resources_given" = 0 ] && [ "$interactive" = 1 ]; then
+		if prompt_value "Default resources CPU:MEMORY:DISK (e.g. 4:8:5)" "2:4:2" resources || [ "$save_defaults" = 1 ]; then
 			resources_given=1
 		fi
 	fi
-	if [ "$disk_grow_given" = 0 ] && [ "$interactive" = 1 ]; then
-		if prompt_yes_no "Grow orb disks automatically? (y/n)" "Y" disk_grow; then
+	if [ "$disk_grow_given" = 0 ] && [ -z "$disk_configured" ] && [ "$interactive" = 1 ]; then
+		if prompt_yes_no "Grow orb disks automatically? (y/n)" "Y" disk_grow || [ "$save_defaults" = 1 ]; then
 			disk_grow_given=1
 		fi
 	fi
-	validate_config
 }
 
 write_env() {
-	local tmp
+	local upgrading=$1 tmp
+	if [ "$upgrading" = 1 ] && [ -z "$token" ] &&
+		{ [ "$cleanup_mode" != workspace ] || [ -z "$m2m_client_secret" ]; }; then
+		return 0
+	fi
 	tmp=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-env.XXXXXX")
 	tmp_env=$tmp
-	awk -v token="$token" '
-		/^AMP_ORB_PROVIDER_TOKEN=/ { print "AMP_ORB_PROVIDER_TOKEN=" token; next }
-		{ print }
-	' "$ENV_EXAMPLE" >"$tmp"
-	grep -Fqx "AMP_ORB_PROVIDER_TOKEN=$token" "$tmp" ||
-		die "env.example has no AMP_ORB_PROVIDER_TOKEN line"
+	if [ "$upgrading" = 1 ] && [ -f "$ENV_FILE" ]; then
+		cat "$ENV_FILE" >"$tmp"
+		if [ -n "$(tail -c 1 "$ENV_FILE")" ]; then printf '\n' >>"$tmp"; fi
+		if [ -n "$token" ]; then printf 'AMP_ORB_PROVIDER_TOKEN=%s\n' "$token" >>"$tmp"; fi
+	else
+		awk -v token="$token" '
+			/^AMP_ORB_PROVIDER_TOKEN=/ { print "AMP_ORB_PROVIDER_TOKEN=" token; next }
+			{ print }
+		' "$ENV_EXAMPLE" >"$tmp"
+		grep -Fqx "AMP_ORB_PROVIDER_TOKEN=$token" "$tmp" ||
+			die "env.example has no AMP_ORB_PROVIDER_TOKEN line"
+	fi
+	if [ "$cleanup_mode" = workspace ] && [ -n "$m2m_client_secret" ]; then
+		# Escape double-quoted systemd EnvironmentFile values.
+		local quoted_secret=${m2m_client_secret//\\/\\\\}
+		quoted_secret=${quoted_secret//\"/\\\"}
+		quoted_secret=${quoted_secret//\$/\\\$}
+		quoted_secret=${quoted_secret//\`/\\\`}
+		printf 'AMP_M2M_CLIENT_SECRET="%s"\n' "$quoted_secret" >>"$tmp"
+	fi
 	install -d -m 700 "$CONFIG_DIR"
 	install -m 600 "$tmp" "$ENV_FILE"
+	config_updated=1
 	rm -f "$tmp"
 	tmp_env=''
 }
@@ -597,11 +771,11 @@ write_config() {
 	local tmp
 	tmp=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-config.XXXXXX")
 	tmp_config=$tmp
-	# Write only the values the user supplied; dispatch.sh and disk-grow.sh fill
-	# every other field from their built-in defaults.
-	jq -n \
+	# Write only the values the user supplied and let the services fill defaults.
+	jq -s \
 		--arg api_key "$api_key" \
 		--arg template "$template" \
+		--argjson write_template "$write_template" \
 		--arg region "$region" \
 		--arg type "$type" \
 		--argjson resources "$resources_json" \
@@ -609,16 +783,28 @@ write_config() {
 		--argjson type_given "$type_given" \
 		--argjson resources_given "$resources_given" \
 		--argjson disk_grow "$disk_grow" \
+		--argjson archive_cleanup "$archive_cleanup" \
+		--argjson archive_cleanup_given "$archive_cleanup_given" \
+		--arg cleanup_mode "$cleanup_mode" \
+		--arg m2m_client_id "$m2m_client_id" \
 		--argjson disk_grow_given "$disk_grow_given" '
-			{agent37_api_key: $api_key, template: $template}
-			+ (if $region_given == 1 then {region: $region} else {} end)
-			+ (if $type_given == 1 then {type: $type} else {} end)
-			+ (if $resources_given == 1 then {resources: $resources} else {} end)
-			+ (if $disk_grow_given == 1 then {disk_grow: {enabled: ($disk_grow == 1)}} else {} end)
-		' >"$tmp" ||
+			(.[0] // {}) as $existing
+			| ($existing + {agent37_api_key: $api_key}
+			   + (if $write_template == 1 then {template: $template} else {} end)
+			   + (if $region_given == 1 then {region: $region} else {} end)
+			   + (if $type_given == 1 then {type: $type} else {} end)
+			   + (if $resources_given == 1 then {resources: $resources} else {} end))
+			* (if $disk_grow_given == 1 then {disk_grow: {enabled: ($disk_grow == 1)}} else {} end)
+			* (if $archive_cleanup_given == 1 then {cleanup: {enabled: ($archive_cleanup == 1)}} else {} end)
+			* (if $cleanup_mode == "workspace" then {cleanup: {mode: $cleanup_mode, m2m_client_id: $m2m_client_id}}
+			   elif $cleanup_mode == "personal" then {cleanup: {mode: $cleanup_mode}} else {} end)
+		' "$@" </dev/null >"$tmp" ||
 		die "cannot build config.json"
-	install -d -m 700 "$CONFIG_DIR"
-	install -m 600 "$tmp" "$CONFIG_FILE"
+	if [ "$#" = 0 ] || ! cmp -s <(jq -cS . "$CONFIG_FILE") <(jq -cS . "$tmp"); then
+		install -d -m 700 "$CONFIG_DIR"
+		install -m 600 "$tmp" "$CONFIG_FILE"
+		config_updated=1
+	fi
 	rm -f "$tmp"
 	tmp_config=''
 }
@@ -633,14 +819,6 @@ install_files() {
 	for file in "${UNITS[@]}"; do
 		install -m 644 "$SCRIPT_DIR/$file" "$UNIT_DIR/$file"
 	done
-}
-
-units_installed() {
-	local unit
-	for unit in "${UNITS[@]}"; do
-		[ -f "$UNIT_DIR/$unit" ] || return 1
-	done
-	return 0
 }
 
 linger_enabled() {
@@ -688,9 +866,22 @@ read_state_linger() {
 	fi
 }
 
+configure_cleanup_timer() {
+	local disabled
+	disabled=$(jq -r '.cleanup.enabled == false' "$CONFIG_FILE")
+	if [ "$disabled" = true ]; then
+		systemctl --user disable --now "$CLEANUP_TIMER"
+		systemctl --user stop "$CLEANUP_SERVICE"
+		log 'archived sandbox cleanup is disabled'
+	else
+		systemctl --user enable --now "$CLEANUP_TIMER"
+	fi
+}
+
 enable_units() {
 	systemctl --user daemon-reload
 	systemctl --user enable --now "$SERVICE"
+	configure_cleanup_timer
 	if disk_grow_enabled; then
 		systemctl --user enable --now "$DISK_TIMER"
 	else
@@ -704,6 +895,7 @@ enable_units() {
 restart_units() {
 	systemctl --user daemon-reload
 	systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
+	configure_cleanup_timer
 	if disk_grow_enabled; then
 		systemctl --user enable "$DISK_TIMER" 2>/dev/null || warn "could not enable $DISK_TIMER"
 		systemctl --user restart "$DISK_TIMER" 2>/dev/null || warn "could not restart $DISK_TIMER"
@@ -713,48 +905,35 @@ restart_units() {
 }
 
 do_install() {
-	local existing=0 units_before=0
+	local existing=0 provider_unit_before=0 interactive=0
 	check_source_files
 	check_install_dependencies
 	resolve_paths
-	if [ -f "$CONFIG_FILE" ] && [ -f "$ENV_FILE" ]; then
-		existing=1
-	elif [ -f "$CONFIG_FILE" ]; then
-		die "$CONFIG_FILE exists but $ENV_FILE is missing; create env with AMP_ORB_PROVIDER_TOKEN"
-	fi
-	if [ "$action" = upgrade ] && [ "$existing" = 0 ]; then
-		die "Agent37 orb provider is not installed; run ./install.sh install"
-	fi
-	if units_installed; then
-		units_before=1
-	fi
+	if [ -f "$CONFIG_FILE" ]; then existing=1; fi
+	if [ -f "$UNIT_DIR/$SERVICE" ]; then provider_unit_before=1; fi
+	if [ "$non_interactive" = 0 ] && has_terminal; then interactive=1; fi
+	gather_config "$interactive" "$existing"
+	check_template
 	if [ "$existing" = 1 ]; then
-		if [ "$config_option_seen" = 1 ]; then
-			warn "configuration options are ignored on upgrade; edit config.json and env to change configuration"
-		fi
-		log "existing installation found; updating files and leaving configuration unchanged"
-		load_existing_config
-		check_template
+		log "existing installation found; updating files"
 	else
-		gather_config
-		check_template
 		log "installing Agent37 orb provider"
-		write_env
+	fi
+	write_env "$existing"
+	if [ "$existing" = 0 ]; then
 		write_config
+	elif [ "$interactive" = 1 ] || [ "$config_option_seen" = 1 ]; then
+		write_config "$CONFIG_FILE"
 	fi
 	install_files
-	if [ "$existing" = 0 ]; then
-		ensure_linger
-		write_state "$linger_owned"
-	elif [ ! -f "$STATE_FILE" ]; then
-		if [ "$units_before" = 0 ]; then
+	if [ "$existing" = 0 ] || [ ! -f "$STATE_FILE" ]; then
+		local linger_owned=0
+		if [ "$existing" = 0 ] || [ "$provider_unit_before" = 0 ]; then
 			ensure_linger
-			write_state "$linger_owned"
-		else
-			write_state 0
 		fi
+		write_state "$linger_owned"
 	fi
-	if [ "$existing" = 0 ] || [ "$units_before" = 0 ]; then
+	if [ "$provider_unit_before" = 0 ]; then
 		enable_units
 	else
 		restart_units
@@ -762,7 +941,11 @@ do_install() {
 	log "scripts installed in $DATA_DIR"
 	log "configuration in $CONFIG_DIR"
 	if [ "$existing" = 1 ]; then
-		log "configuration left unchanged"
+		if [ "$config_updated" = 1 ]; then
+			log "saved configuration changes"
+		else
+			log "configuration left unchanged"
+		fi
 	else
 		log "Agent37 template \"$template\" is ready"
 	fi
@@ -806,15 +989,15 @@ do_uninstall() {
 	linger=$(read_state_linger)
 	[ "$linger" = 1 ] || linger=0
 	if command -v systemctl >/dev/null 2>&1; then
-		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" 2>/dev/null || true
-		systemctl --user stop "$DISK_SERVICE" 2>/dev/null || true
+		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" "$CLEANUP_TIMER" 2>/dev/null || true
+		systemctl --user stop "$DISK_SERVICE" "$CLEANUP_SERVICE" 2>/dev/null || true
 		systemctl --user reset-failed "${UNITS[@]}" 2>/dev/null || true
 	else
 		warn "systemctl is not available; skipping service shutdown"
 	fi
-	rm -f "$UNIT_DIR/$SERVICE" "$UNIT_DIR/$DISK_SERVICE" "$UNIT_DIR/$DISK_TIMER"
+	for unit in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$unit"; done
 	rm -f "$UNIT_DIR/default.target.wants/$SERVICE" \
-		"$UNIT_DIR/timers.target.wants/$DISK_TIMER"
+		"$UNIT_DIR/timers.target.wants/$DISK_TIMER" "$UNIT_DIR/timers.target.wants/$CLEANUP_TIMER"
 	if command -v systemctl >/dev/null 2>&1; then
 		systemctl --user daemon-reload 2>/dev/null || warn "could not reload the systemd user manager"
 	fi
@@ -862,6 +1045,6 @@ do_uninstall() {
 }
 
 case "$action" in
-install | upgrade) do_install ;;
+install) do_install ;;
 uninstall) do_uninstall ;;
 esac

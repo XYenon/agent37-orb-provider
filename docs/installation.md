@@ -52,6 +52,8 @@ The interactive wizard will prompt for:
 - **Instance Type**: `default` (container sandbox), `performance`, or `vm` (full virtual machine).
 - **Default Resources**: Shape definition in `CPU:MEMORY:DISK` format (default: `2:4:2`).
 - **Disk Autogrow**: Whether to activate the background 1-minute disk resize timer.
+- **Archived Sandbox Cleanup** is on by default. Answer `n` to disable the hourly timer and skip cleanup authentication setup.
+- **Amp Provider Mode** appears when cleanup is enabled. Choose `personal` to reuse the saved Amp CLI login or run `amp login` if needed. Choose `workspace` to enter the M2M client ID and secret for an app with `amp.api:threads.meta:read`. The installer hides the secret as you type and saves it in `env` alongside the provider token.
 
 The script automatically queries Agent37's API to ensure the template exists. If the template is missing or the official image lacks the mandatory entrypoint override, the script fixes it automatically.
 
@@ -72,6 +74,13 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
     --disk-grow
 ```
 
+For a new unattended installation, use `--no-cleanup` to disable the hourly timer. To configure cleanup, choose `--cleanup-mode personal` or `--cleanup-mode workspace`.
+
+- For `personal`, sign in with `amp login` as the provider user before installing. The installer checks the saved login without prompting.
+- For `workspace`, pass `--m2m-client-id ID` and provide `AMP_M2M_CLIENT_SECRET` in the installer's environment. The installer saves the secret in `env` and the client ID in `config.json`.
+
+If you omit the cleanup options, the installer leaves cleanup enabled and uses the defaults described in [Archived Sandbox Cleanup](configuration.md#5-archived-sandbox-cleanup-cleanup).
+
 #### Complete CLI Option Reference
 
 | Option | Default | Description |
@@ -84,18 +93,28 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
 | `--resources SHAPE` | `2:4:2` | Default CPU:Memory:Disk string (e.g. `4:8:5`) |
 | `--disk-grow` | Enabled | Enable automated disk autogrow timer |
 | `--no-disk-grow` | — | Disable automated disk autogrow |
+| `--cleanup` | Enabled | Enable the hourly archive cleanup timer |
+| `--no-cleanup` | — | Disable the archive cleanup timer and stop any running scan |
+| `--cleanup-mode MODE` | Unset | Set cleanup authentication to `personal` or `workspace` |
+| `--m2m-client-id ID` | Unset | Set the workspace M2M client ID |
 | `--no-install-amp` | — | Skip auto-installing the Amp CLI if missing |
 | `--non-interactive` | — | Fail immediately if required parameters are missing |
 
 ### Upgrading an Existing Installation
 
-To upgrade the provider scripts and systemd units while preserving your existing configuration (`config.json` and `env`):
+Run the same install command to upgrade the provider scripts and systemd units:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh | bash -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/install.sh | bash -s -- install
 ```
 
-*(From a git checkout, run `./install.sh upgrade`).*
+From a git checkout, run `./install.sh install`. The old `upgrade` command is an alias for `install`.
+
+When a terminal is available, the installer asks for missing values from the install prompts. It keeps existing settings and saves the answers, including any defaults you accept. If archive cleanup is enabled for a workspace and an M2M credential is missing, the installer asks for that credential.
+
+Use `--non-interactive` to skip all prompts. The installer applies the configuration options you pass and keeps the other settings. For example, `./install.sh install --non-interactive --region eu` changes the region during the upgrade. With no configuration options or M2M secret, the installer leaves `config.json` and `env` untouched.
+
+To enable workspace cleanup on an existing installation, pass `--cleanup --cleanup-mode workspace --m2m-client-id ID` and set `AMP_M2M_CLIENT_SECRET` in the installer's environment. You can omit credentials already saved on the host. To enable personal cleanup, pass `--cleanup --cleanup-mode personal` after signing in as the provider user.
 
 ---
 
@@ -140,7 +159,7 @@ The provider strictly adheres to XDG Base Directory standards:
 | :--- | :--- | :--- |
 | **Main Configuration** | `$XDG_CONFIG_HOME/agent37-orb-provider/config.json` | `%E/agent37-orb-provider/config.json` |
 | **Provider Token** | `$XDG_CONFIG_HOME/agent37-orb-provider/env` | `%E/agent37-orb-provider/env` |
-| **Executable Scripts** | `$XDG_DATA_HOME/agent37-orb-provider/{common,dispatch,disk-grow}.sh` | `%D/agent37-orb-provider/*.sh` |
+| **Executable Scripts** | `$XDG_DATA_HOME/agent37-orb-provider/{common,dispatch,disk-grow,cleanup}.sh` | `%D/agent37-orb-provider/*.sh` |
 | **Runtime Lockfiles** | `$XDG_RUNTIME_DIR/agent37-orb-provider` | `%t/agent37-orb-provider` |
 | **User Units** | `$XDG_CONFIG_HOME/systemd/user/` | `%h/.config/systemd/user/` |
 
@@ -164,12 +183,15 @@ install -d -m 755 "$XDG_DATA_HOME/agent37-orb-provider"
 install -m 755 common.sh "$XDG_DATA_HOME/agent37-orb-provider/common.sh"
 install -m 755 dispatch.sh "$XDG_DATA_HOME/agent37-orb-provider/dispatch.sh"
 install -m 755 disk-grow.sh "$XDG_DATA_HOME/agent37-orb-provider/disk-grow.sh"
+install -m 755 cleanup.sh "$XDG_DATA_HOME/agent37-orb-provider/cleanup.sh"
 
 # 4. Deploy systemd user service and timer definitions
 install -d -m 755 "$XDG_CONFIG_HOME/systemd/user"
 install -m 644 agent37-orb-provider.service "$XDG_CONFIG_HOME/systemd/user/"
 install -m 644 agent37-orb-provider-disk-grow.service "$XDG_CONFIG_HOME/systemd/user/"
 install -m 644 agent37-orb-provider-disk-grow.timer "$XDG_CONFIG_HOME/systemd/user/"
+install -m 644 agent37-orb-provider-cleanup.service "$XDG_CONFIG_HOME/systemd/user/"
+install -m 644 agent37-orb-provider-cleanup.timer "$XDG_CONFIG_HOME/systemd/user/"
 
 # 5. Enable and start units
 systemctl --user daemon-reload
@@ -178,6 +200,14 @@ systemctl --user enable --now agent37-orb-provider-disk-grow.timer
 
 # 6. Enable systemd user lingering (critical for background persistence)
 loginctl enable-linger "$USER"
+```
+
+If you use archive cleanup, configure authentication before starting its timer. For a personal provider, set `cleanup.mode` to `personal` and run `amp login` as the provider user. Set `AMP_URL` for that command if you use a custom `cleanup.amp_base`. For a workspace provider, set `cleanup.mode` to `workspace` and add `cleanup.m2m_client_id` to `config.json`. Use a workspace M2M client with the `amp.api:threads.meta:read` scope and save its secret as `AMP_M2M_CLIENT_SECRET` in `env`.
+
+When `cleanup.enabled` is true, start the hourly timer.
+
+```bash
+systemctl --user enable --now agent37-orb-provider-cleanup.timer
 ```
 
 > [!NOTE]
@@ -264,7 +294,7 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
 *(From a checkout: `./install.sh uninstall`).*
 
 The script prompts for confirmation before removing:
-- Stops and disables `agent37-orb-provider.service`, `agent37-orb-provider-disk-grow.service`, and `agent37-orb-provider-disk-grow.timer`.
+- Stops and disables the provider, disk grow, and archive cleanup units.
 - Removes script files and systemd unit files.
 - Removes configuration files (`config.json`, `env`) and ephemeral state.
 - Disables `loginctl linger` (only if this installer originally enabled it).

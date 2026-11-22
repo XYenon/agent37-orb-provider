@@ -7,6 +7,7 @@ Type=simple
 EnvironmentFile=%E/agent37-orb-provider/env
 WorkingDirectory=%h
 RuntimeDirectory=agent37-orb-provider
+RuntimeDirectoryPreserve=yes
 ExecStart=%h/.local/bin/amp orb provider %D/agent37-orb-provider/dispatch.sh
 Restart=on-failure
 RestartSec=5

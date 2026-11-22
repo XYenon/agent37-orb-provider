@@ -1,0 +1,8 @@
+[Unit]
+Description=Reclaim archived Agent37 orbs
+
+[Service]
+Type=oneshot
+EnvironmentFile=%E/agent37-orb-provider/env
+ExecStart=/bin/bash -c 'exec "$${XDG_DATA_HOME:-$$HOME/.local/share}/agent37-orb-provider/cleanup.sh"'
+NoNewPrivileges=yes

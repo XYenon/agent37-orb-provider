@@ -208,7 +208,7 @@ select_options() {
 
 list_instances() {
 	retry_request GET "/v1/instances" "" 3 1
-	INSTANCES_JSON=$HTTP_BODY
+	INSTANCES_JSON=$(instance_list_json) || die 'invalid instance list'
 }
 
 find_instance() {
@@ -505,7 +505,7 @@ start_bootstrap() {
 }
 
 acquire_lock() {
-	open_lock "$CFG_STATE_DIR/${ORB_ID//[^A-Za-z0-9._-]/_}.lock"
+	open_lock "$(orb_lock_path "$ORB_ID")"
 }
 
 # Stop an instance so the next start boots fresh. A sleeper parked in cold storage
@@ -631,9 +631,9 @@ do_pause() {
 do_delete() {
 	if ! find_instance; then
 		log "no instance found; nothing to delete"
-		return 0
+	else
+		delete_instance "$INSTANCE_ID" || die "failed to delete instance $INSTANCE_ID"
 	fi
-	delete_instance "$INSTANCE_ID" || die "failed to delete instance $INSTANCE_ID"
 }
 
 validate() {

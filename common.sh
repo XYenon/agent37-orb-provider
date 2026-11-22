@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared Agent37 client for dispatch.sh and disk-grow.sh.
+# Shared Agent37 client and lifecycle state for provider scripts.
 #
 # Sourced, never executed. Both scripts run under `set -euo pipefail` and source
 # this file after they set LOG_TAG, CFG_DEBUG, CFG_API_BASE, CFG_API_KEY,
@@ -100,19 +100,53 @@ budget_check() {
 	return 0
 }
 
-# Overridden by a script that clamps request timeouts to a budget.
+# Linux uptime is monotonic and has centisecond precision.
+monotonic_cs() {
+	local uptime
+	IFS=' ' read -r uptime _ </proc/uptime || return 1
+	printf '%d' "$((10#${uptime/./}))"
+}
+
+# Leave half the dispatch lock wait available for dispatch itself.
+orb_lock_deadline() {
+	local now
+	now=$(monotonic_cs) || return 1
+	printf '%d' "$((now + CFG_LOCK_WAIT_SECONDS * 50))"
+}
+
+# Both request timeouts and retry sleeps use the same remaining lock budget.
+bounded_lock_timeout() {
+	if [ -z "${lock_deadline:-}" ]; then
+		printf '%s' "$1"
+		return
+	fi
+	local now remaining limit=$(($1 * 100))
+	now=$(monotonic_cs) || return 1
+	remaining=$((lock_deadline - now))
+	(( remaining > 0 )) || return 1
+	if (( remaining < limit )); then limit=$remaining; fi
+	printf '%d.%02d' "$((limit / 100))" "$((limit % 100))"
+}
+
+# Dispatch overrides this with its job budget.
 http_timeout() {
-	printf '%s' "$CFG_API_TIMEOUT_SECONDS"
+	bounded_lock_timeout "$CFG_API_TIMEOUT_SECONDS"
 }
 
 http_request() {
 	local method=$1 url=$2 auth=$3 data=${4-}
+	local timeout
+	if ! timeout=$(http_timeout); then
+		HTTP_STATUS=000
+		HTTP_BODY='request time budget exhausted'
+		return 0
+	fi
 	local curl_args=(-sS -o "$RESPONSE_FILE" -w '%{http_code}' -X "$method" "$url"
-		-H "$auth" --max-time "$(http_timeout)")
+		--max-time "$timeout")
 	if [ -n "$data" ]; then
 		curl_args+=(-H 'Content-Type: application/json' --data "$data")
 	fi
-	if HTTP_STATUS=$(curl "${curl_args[@]}" 2>"$CURL_ERR"); then
+	if HTTP_STATUS=$(printf '%s\n' "$auth" | curl -q -H @- "${curl_args[@]}" 2>"$CURL_ERR"); then
 		HTTP_BODY=$(cat "$RESPONSE_FILE")
 	else
 		HTTP_STATUS=000
@@ -162,7 +196,7 @@ retry_request() {
 # reported as a nonzero return, so the caller decides whether it is fatal.
 retry_exec() {
 	local id=$1 command=$2 name=${3-}
-	local attempt=1 delay=1 code
+	local attempt=1 delay=1 code pause
 	while :; do
 		budget_check
 		exec_api "$id" "$command" "$name"
@@ -174,8 +208,9 @@ retry_exec() {
 			log "exec failed with $HTTP_STATUS${code:+ ($code)}: $HTTP_BODY"
 			return 1
 		fi
-		log "retrying exec in ${delay}s after $HTTP_STATUS${code:+ ($code)}"
-		sleep "$delay"
+		pause=$(bounded_lock_timeout "$delay") || return 1
+		log "retrying exec in ${pause}s after $HTTP_STATUS${code:+ ($code)}"
+		sleep "$pause"
 		attempt=$((attempt + 1))
 		delay=$((delay * 2))
 		if [ "$delay" -gt "$CFG_EXEC_RETRY_MAX_DELAY" ]; then
@@ -184,9 +219,6 @@ retry_exec() {
 	done
 }
 
-# default_state_dir: where the per-orb lock files live. systemd sets RUNTIME_DIRECTORY
-# (RuntimeDirectory=) and STATE_DIRECTORY (StateDirectory=), and either may hold a
-# colon-separated list, so take its first entry.
 default_state_dir() {
 	local dir
 	if [ -n "${RUNTIME_DIRECTORY:-}" ]; then
@@ -199,6 +231,24 @@ default_state_dir() {
 		dir=${TMPDIR:-/tmp}/agent37-amp-orbs
 	fi
 	printf '%s' "$dir"
+}
+
+instance_list_json() {
+	jq -ces 'select(length == 1) | .[0]
+		| select(type == "object" and (.data | type) == "array")' <<<"$HTTP_BODY"
+}
+
+orb_lock_path() {
+	local orb_id=$1
+	printf '%s/%s.lock' "$CFG_STATE_DIR" "${orb_id//[^A-Za-z0-9._-]/_}"
+}
+
+# Call in a subshell. Return 2 when the file cannot be opened, or 1 when flock fails.
+try_orb_lock() {
+	local lock_file
+	lock_file=$(orb_lock_path "$1")
+	exec {ORB_LOCK_FD}>"$lock_file" || return 2
+	flock -n "$ORB_LOCK_FD" || return 1
 }
 
 # open_lock <lock-file>: take an exclusive lock, creating the directory first.

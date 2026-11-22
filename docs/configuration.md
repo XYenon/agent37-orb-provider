@@ -3,7 +3,7 @@
 The Agent37 Orb Provider is configured via two files residing in `$XDG_CONFIG_HOME/agent37-orb-provider/` (defaults to `~/.config/agent37-orb-provider/`):
 
 1. **`config.json`**: Primary JSON configuration containing Agent37 credentials, defaults, timeouts, custom orb types, and disk autogrow policies.
-2. **`env`**: Shell environment file containing only `AMP_ORB_PROVIDER_TOKEN`. (Separated so the Amp CLI can inherit the token via systemd `EnvironmentFile` without exposing API keys).
+2. **`env`** contains `AMP_ORB_PROVIDER_TOKEN` and, for workspace cleanup, `AMP_M2M_CLIENT_SECRET`. The systemd services load it as an `EnvironmentFile`.
 
 > [!IMPORTANT]
 > Both `config.json` and `env` contain sensitive secrets. Ensure permissions remain set to `0600` (`chmod 600 config.json env`).
@@ -86,7 +86,7 @@ These defaults apply whenever a job does not specify an `ORB_TYPE` or when the g
 | `exec_retry_attempts` | `integer` | `10` | Maximum retries for exec requests encountering transient errors (`409 try_again`, `5xx`). |
 | `exec_retry_max_delay` | `integer` | `8` | Maximum backoff delay (in seconds) between exec retries. |
 | `bootstrap_check_timeout_seconds` | `integer` | `120` | Maximum wait time for the `amp orb bootstrap` process to register in process table. |
-| `lock_wait_seconds` | `integer` | `60` | Wait timeout for acquiring the local file lock for a specific `ORB_ID`. |
+| `lock_wait_seconds` | `integer` | `60` | Time dispatch waits for an Orb lock. Cleanup and disk grow cap their locked requests and retry waits at half this value. |
 | `state_dir` | `string` | `null` | Directory for file locks. Automatically discovers `RUNTIME_DIRECTORY` or `$XDG_RUNTIME_DIR`. |
 | `debug` | `boolean` | `false` | When `true`, logs every HTTP method, path, and status code. (Never logs authorization tokens or payloads). |
 
@@ -101,6 +101,33 @@ The provider includes an automated disk resize subsystem executed periodically b
 | `disk_grow.threshold_percent` | `integer` | `90` | Percentage of disk utilization that triggers an expansion. |
 | `disk_grow.min_free_gb` | `integer` | `1` | Free storage threshold in GB; expands if available space drops below this. |
 | `disk_grow.dry_run` | `boolean` | `false` | When `true`, logs expansion decisions without calling the resize endpoint. |
+
+### 5. Archived Sandbox Cleanup (`cleanup`)
+
+Use one Amp orb provider per Agent37 workspace. The hourly timer finds instances by `metadata.amp_orb_id`, including instances created before cleanup was installed. An instance is eligible when it is stopped or sleeping, its Amp thread is archived, and the thread's `updatedAt` is at least `retention_days` days old. The first scan can delete an instance that already meets these conditions. The service starts with the oldest eligible thread and checks all conditions again before deleting each instance and its disk. The Amp thread remains available. A later message starts a fresh orb, and files that existed only on the deleted disk are lost.
+
+| JSON Key | Default | Description |
+| --- | --- | --- |
+| `cleanup.enabled` | `true` | Set to `false` to disable cleanup. The installer disables the timer and stops any running scan. |
+| `cleanup.mode` | `personal` | Use the saved Amp CLI login in `personal` mode or set `workspace` to use M2M. The interactive installer asks for this mode when cleanup is enabled and no mode is saved. |
+| `cleanup.retention_days` | `7` | Minimum number of days since the archived thread's last update. |
+| `cleanup.dry_run` | `false` | Set to `true` to log eligible instances without deleting them. |
+| `cleanup.m2m_client_id` | `null` | Workspace M2M OAuth client ID. |
+| `cleanup.amp_base` | `https://ampcode.com` | Amp server origin. Use the workspace's required custom domain if applicable. |
+| `cleanup.m2m_token_url` | `https://auth.ampcode.com/oauth2/token` | OAuth client credentials endpoint. |
+
+For a workspace provider, create an Amp M2M application in the same workspace with the `amp.api:threads.meta:read` scope. Set `cleanup.mode` to `workspace`, put the client ID in `cleanup.m2m_client_id`, and put `AMP_M2M_CLIENT_SECRET` in `env`. The scan requires both credentials.
+
+For a personal provider, set `cleanup.mode` to `personal` and use the provider owner's Amp CLI account. The interactive installer checks the saved login and runs `amp login` if needed. For a manual setup, run `amp login` as the system user that runs the provider.
+
+To disable cleanup manually, set `cleanup.enabled` to `false`, disable the timer, and stop the service.
+
+```bash
+systemctl --user disable --now agent37-orb-provider-cleanup.timer
+systemctl --user stop agent37-orb-provider-cleanup.service
+```
+
+Review runs with `journalctl --user -u agent37-orb-provider-cleanup.service`. If a DELETE times out, the service logs an unknown outcome and checks eligibility again on the next scan. A spawn that sees the instance as `deleting` waits for it to disappear before creating a fresh orb. If the instance still appears stopped, a spawn may start it while the earlier DELETE is pending. The public API does not document a state precondition or how it orders those requests. [Agent37 DELETE reference](https://www.agent37.com/docs/agents-api/instances/delete)
 
 ---
 

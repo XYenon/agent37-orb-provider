@@ -87,7 +87,7 @@ stateDiagram-v2
 
 #### `spawn` (Start / Resume Session)
 1. **Orb ID Tracking**: Searches Agent37 instances by `metadata.amp_orb_id == ORB_ID`.
-2. **Local Concurrency Protection**: Acquires a per-orb `flock` in `$XDG_RUNTIME_DIR/agent37-orb-provider/`. Prevents duplicate instances if multiple dispatch jobs trigger simultaneously on the same host.
+2. **Local Concurrency Protection**: Acquires a per-orb `flock` in the configured `state_dir`. Dispatch, archive cleanup, and resize use the same lock on the provider host.
 3. **State Recovery**:
    - **Non-existent**: Creates a new instance.
    - **`running`**: Skips start; immediately ensures `amp orb bootstrap` is running.
