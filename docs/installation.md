@@ -97,6 +97,8 @@ If you omit the cleanup options, the installer leaves cleanup enabled and uses t
 | `--no-cleanup` | — | Disable the archive cleanup timer and stop any running scan |
 | `--cleanup-mode MODE` | Unset | Set cleanup authentication to `personal` or `workspace` |
 | `--m2m-client-id ID` | Unset | Set the workspace M2M client ID |
+| `--update-images` | Enabled | Resolve the latest remote digest and update registered built-in templates (`amp-orb`, `amp-orb-arch`) on Agent37 (existing instances and custom templates are not updated) |
+| `--no-update-images` | — | Skip updating Agent37 template images |
 | `--no-install-amp` | — | Skip auto-installing the Amp CLI if missing |
 | `--non-interactive` | — | Fail immediately if required parameters are missing |
 
@@ -113,6 +115,14 @@ From a git checkout, run `./install.sh install`. The old `upgrade` command is an
 When a terminal is available, the installer asks for missing values from the install prompts. It keeps existing settings and saves the answers, including any defaults you accept. If archive cleanup is enabled for a workspace and an M2M credential is missing, the installer asks for that credential.
 
 Use `--non-interactive` to skip all prompts. The installer applies the configuration options you pass and keeps the other settings. For example, `./install.sh install --non-interactive --region eu` changes the region during the upgrade. With no configuration options or M2M secret, the installer leaves `config.json` and `env` untouched.
+
+By default, the installer also refreshes any registered built-in templates (`amp-orb` and `amp-orb-arch`) on Agent37 without prompting. Pass `--no-update-images` to skip refreshing template images:
+
+```bash
+./install.sh install --non-interactive --no-update-images
+```
+
+Only `amp-orb` and `amp-orb-arch` are checked; unregistered built-in templates and custom templates are skipped. Because Agent37 reuses the existing snapshot and revision when `PATCH /v1/templates/{name}` receives the exact same `image_ref` string, the installer queries each image's OCI Registry v2 manifest digest for `AGENT37_OFFICIAL_IMAGE_REF` / `AGENT37_ARCH_IMAGE_REF` (default `:latest`, anonymous Bearer auth supported) and sends `PATCH` with `<repo>@sha256:<digest>` only when the digest changed. For `amp-orb`, it also ensures `"entrypoint": ["sleep", "infinity"]` is set, since Agent37's template API has no separate `cmd` field and `entrypoint` replaces both `ENTRYPOINT` and `CMD`. Existing instances are not updated, registries that deny anonymous access (`401`/`403`) are skipped with a warning, and `config.json` / `env` are left unchanged unless you pass other configuration options.
 
 To enable workspace cleanup on an existing installation, pass `--cleanup --cleanup-mode workspace --m2m-client-id ID` and set `AMP_M2M_CLIENT_SECRET` in the installer's environment. You can omit credentials already saved on the host. To enable personal cleanup, pass `--cleanup --cleanup-mode personal` after signing in as the provider user.
 

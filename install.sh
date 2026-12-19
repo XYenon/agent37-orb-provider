@@ -66,6 +66,9 @@ m2m_client_id=''
 m2m_client_secret=${AMP_M2M_CLIENT_SECRET:-}
 unset AMP_M2M_CLIENT_SECRET
 config_updated=0
+update_images=1
+update_images_given=0
+created_template=''
 install_amp=1
 install_amp_given=0
 non_interactive=0
@@ -74,14 +77,14 @@ keep_linger=0
 keep_config=0
 config_option_seen=0
 linger_owned=0
-tmp_env=''
-tmp_config=''
-tmp_source=''
-tmp_api_out=''
-tmp_api_err=''
-TEMPLATE_STATUS=''
-TEMPLATE_BODY=''
-TEMPLATE_ERROR=''
+TMP_DIR=''
+HTTP_STATUS=''
+HTTP_HEADERS=''
+HTTP_BODY=''
+HTTP_ERROR=''
+PRIMARY_TEMPLATE_BODY=''
+REGISTRY_ACCEPT='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+RESOLVED_DIGEST=''
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -91,10 +94,13 @@ die() {
 }
 
 cleanup() {
-	rm -f "${tmp_env:-}" "${tmp_config:-}" "${tmp_api_out:-}" "${tmp_api_err:-}"
-	[ -z "$tmp_source" ] || rm -rf "$tmp_source"
+	[ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
+
+ensure_tmp_dir() {
+	[ -n "$TMP_DIR" ] || TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agent37-orb-install.XXXXXX")
+}
 
 usage() {
 	cat <<'EOF'
@@ -116,6 +122,8 @@ Install options:
   --no-cleanup           Do not reclaim archived sandboxes automatically
   --cleanup-mode MODE    Personal or workspace authentication (personal/workspace)
   --m2m-client-id ID     Workspace M2M client ID; set AMP_M2M_CLIENT_SECRET in the environment
+  --update-images        Update amp-orb and amp-orb-arch templates to the latest digest (default)
+  --no-update-images     Do not update Agent37 template images
   --no-install-amp       Do not install the Amp CLI when it is missing (default: install)
   --non-interactive      Do not prompt; fail if required values are missing
 
@@ -176,14 +184,9 @@ while [ $# -gt 0 ]; do
 		parse_config_option "${1%%=*}" "${1#*=}"
 		shift
 		;;
-	--disk-grow)
+	--disk-grow | --no-disk-grow)
 		disk_grow=1
-		disk_grow_given=1
-		config_option_seen=1
-		shift
-		;;
-	--no-disk-grow)
-		disk_grow=0
+		if [ "$1" = --no-disk-grow ]; then disk_grow=0; fi
 		disk_grow_given=1
 		config_option_seen=1
 		shift
@@ -193,6 +196,12 @@ while [ $# -gt 0 ]; do
 		if [ "$1" = --no-cleanup ]; then archive_cleanup=0; fi
 		archive_cleanup_given=1
 		config_option_seen=1
+		shift
+		;;
+	--update-images | --no-update-images)
+		update_images=1
+		if [ "$1" = --no-update-images ]; then update_images=0; fi
+		update_images_given=1
 		shift
 		;;
 	--no-install-amp)
@@ -227,7 +236,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$action" = uninstall ]; then
-	if [ "$config_option_seen" = 1 ] || [ "$install_amp_given" = 1 ]; then
+	if [ "$config_option_seen" = 1 ] || [ "$install_amp_given" = 1 ] || [ "$update_images_given" = 1 ]; then
 		die "uninstall does not accept install options"
 	fi
 else
@@ -245,14 +254,13 @@ resolve_paths() {
 		config=$(sed -n 's/^XDG_CONFIG_HOME=//p' <<<"$systemd_env" | head -n 1)
 		data=$(sed -n 's/^XDG_DATA_HOME=//p' <<<"$systemd_env" | head -n 1)
 		runtime=$(sed -n 's/^XDG_RUNTIME_DIR=//p' <<<"$systemd_env" | head -n 1)
-		XDG_CONFIG_HOME=${config:-$HOME_DIR/.config}
-		XDG_DATA_HOME=${data:-$HOME_DIR/.local/share}
-		XDG_RUNTIME_DIR=${runtime:-/run/user/$(id -u)}
-	else
-		XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME_DIR/.config}
-		XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME_DIR/.local/share}
-		XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+		XDG_CONFIG_HOME=$config
+		XDG_DATA_HOME=$data
+		XDG_RUNTIME_DIR=$runtime
 	fi
+	XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME_DIR/.config}
+	XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME_DIR/.local/share}
+	XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 	CONFIG_DIR=$XDG_CONFIG_HOME/agent37-orb-provider
 	DATA_DIR=$XDG_DATA_HOME/agent37-orb-provider
 	UNIT_DIR=$XDG_CONFIG_HOME/systemd/user
@@ -270,13 +278,13 @@ has_terminal() {
 fetch_source_files() {
 	command -v curl >/dev/null 2>&1 || die "curl is required to download the provider files"
 	command -v tar >/dev/null 2>&1 || die "tar is required to unpack the provider files"
-	tmp_source=$(mktemp -d "${TMPDIR:-/tmp}/agent37-orb-src.XXXXXX")
+	mkdir -p "$TMP_DIR/src"
 	log "downloading the provider files from $SOURCE_URL"
-	curl -fsSL "$SOURCE_URL" -o "$tmp_source/source.tar.gz" || die "cannot download $SOURCE_URL"
-	tar -xzf "$tmp_source/source.tar.gz" -C "$tmp_source" --strip-components=1 ||
+	curl -fsSL "$SOURCE_URL" -o "$TMP_DIR/source.tar.gz" || die "cannot download $SOURCE_URL"
+	tar -xzf "$TMP_DIR/source.tar.gz" -C "$TMP_DIR/src" --strip-components=1 ||
 		die "cannot unpack the provider files"
-	rm -f "$tmp_source/source.tar.gz"
-	SCRIPT_DIR=$tmp_source
+	rm -f "$TMP_DIR/source.tar.gz"
+	SCRIPT_DIR=$TMP_DIR/src
 }
 
 check_source_files() {
@@ -428,61 +436,188 @@ template_error_detail() {
 			([.error.code, .error.message] | map(select(. != null)) | join(": "))
 		elif (.error | type) == "string" then .error
 		else empty end
-	' <<<"$TEMPLATE_BODY" 2>/dev/null || true)
+	' <<<"$HTTP_BODY" 2>/dev/null || true)
 	if [ -n "$detail" ]; then
 		printf '%s' "$detail"
-	elif [ -n "$TEMPLATE_ERROR" ]; then
-		printf '%s' "$TEMPLATE_ERROR"
+	elif [ -n "$HTTP_ERROR" ]; then
+		printf '%s' "$HTTP_ERROR"
 	else
-		printf '%s' "$TEMPLATE_BODY"
+		printf '%s' "$HTTP_BODY"
 	fi
+}
+
+http_request() {
+	local url=$1 out=$TMP_DIR/http.out hdr=$TMP_DIR/http.hdr err=$TMP_DIR/http.err
+	shift
+	: >"$hdr"
+	: >"$out"
+	: >"$err"
+	HTTP_STATUS=$(curl -sS -D "$hdr" -o "$out" -w '%{http_code}' --connect-timeout 5 "$@" "$url" 2>"$err") ||
+		HTTP_STATUS=000
+	HTTP_HEADERS=$(tr -d '\r' <"$hdr" 2>/dev/null || true)
+	HTTP_BODY=$(cat "$out" 2>/dev/null || true)
+	HTTP_ERROR=$(cat "$err" 2>/dev/null || true)
 }
 
 template_api() {
 	local method=$1 path=$2 data=${3-} timeout=${4:-30}
-	local args
-	tmp_api_out=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-api.XXXXXX")
-	tmp_api_err=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-api-err.XXXXXX")
-	args=(-sS -o "$tmp_api_out" -w '%{http_code}' -X "$method" "$API_BASE$path"
-		-H "Authorization: Bearer $api_key" --connect-timeout 5 --max-time "$timeout")
+	local -a args=(-X "$method" -H "Authorization: Bearer $api_key" --max-time "$timeout")
 	if [ -n "$data" ]; then
 		args+=(-H 'Content-Type: application/json' --data "$data")
 	fi
-	TEMPLATE_STATUS=$(curl "${args[@]}" 2>"$tmp_api_err") || TEMPLATE_STATUS=000
-	TEMPLATE_BODY=$(cat "$tmp_api_out" 2>/dev/null || true)
-	TEMPLATE_ERROR=$(cat "$tmp_api_err" 2>/dev/null || true)
-	rm -f "$tmp_api_out" "$tmp_api_err"
+	http_request "$API_BASE$path" "${args[@]}"
+}
+
+has_sleep_entrypoint() {
+	jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"${1-$HTTP_BODY}"
 }
 
 create_template() {
-	local ref body
-	case "$image" in
-	arch) ref=$ARCH_IMAGE_REF ;;
-	*) ref=$OFFICIAL_IMAGE_REF ;;
-	esac
-	if [ "$image" = official ]; then
-		body=$(jq -cn --arg name "$template" --arg ref "$ref" \
-			'{name: $name, image_ref: $ref, entrypoint: ["sleep", "infinity"]}')
-	else
-		body=$(jq -cn --arg name "$template" --arg ref "$ref" '{name: $name, image_ref: $ref}')
-	fi
+	local ref=$OFFICIAL_IMAGE_REF body
+	if [ "$image" = arch ]; then ref=$ARCH_IMAGE_REF; fi
+	body=$(jq -cn --arg name "$template" --arg ref "$ref" --arg image "$image" \
+		'{name: $name, image_ref: $ref} + (if $image == "official" then {entrypoint: ["sleep", "infinity"]} else {} end)')
 	log "registering Agent37 template \"$template\" from $ref (this can take a few minutes)"
 	template_api POST '/v1/templates' "$body" 300
-	case "$TEMPLATE_STATUS" in
-	2[0-9][0-9]) log "registered Agent37 template \"$template\"" ;;
-	*) die "could not register Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+	case "$HTTP_STATUS" in
+	2[0-9][0-9])
+		created_template=$template
+		log "registered Agent37 template \"$template\""
+		;;
+	*) die "could not register Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
 	esac
 }
 
-patch_template_now() {
-	local path
-	path="/v1/templates/$(urlencode "$template")"
-	log "patching Agent37 template \"$template\" entrypoint to sleep infinity"
-	template_api PATCH "$path" '{"entrypoint":["sleep","infinity"]}' 30
-	case "$TEMPLATE_STATUS" in
-	2[0-9][0-9]) log "patched Agent37 template \"$template\"" ;;
-	*) die "could not patch Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+image_ref_without_tag() {
+	local ref=${1%%@*}
+	if [[ "${ref##*/}" == *:* ]]; then printf '%s' "${ref%:*}"; else printf '%s' "$ref"; fi
+}
+
+image_ref_digest() {
+	[[ "$1" == *@sha256:* ]] && printf '%s' "${1##*@}" || true
+}
+
+http_header_value() {
+	awk -F: -v target="$2" '/^HTTP\//{v=""} tolower($1)==target{sub(/^[^:]*:[ \t]*/,""); sub(/[ \t]+$/,""); v=$0} END{if(v!="") print v}' <<<"$1"
+}
+
+resolve_remote_digest() {
+	local ref=$1 input=${1%%@*} registry rest repo tag url challenge realm service scope token digest
+	local -a args=(-L --max-time 30 -H "Accept: $REGISTRY_ACCEPT") token_args=(-L --max-time 30 -G -H 'Accept: application/json')
+	RESOLVED_DIGEST=''
+	[[ "$input" == */* ]] || die "invalid image reference: $ref"
+	registry=${input%%/*}
+	rest=${input#*/}
+	if [[ "${rest##*/}" == *:* ]]; then
+		repo=${rest%:*}
+		tag=${rest##*:}
+	else
+		repo=$rest
+		tag=latest
+	fi
+	url="https://${registry}/v2/${repo}/manifests/$(urlencode "$tag")"
+	http_request "$url" "${args[@]}"
+	if [ "$HTTP_STATUS" = 401 ]; then
+		challenge=$(http_header_value "$HTTP_HEADERS" www-authenticate)
+		if [[ "$challenge" =~ ^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+ ]]; then
+			realm=$(sed -nE 's/.*[[:space:],]realm="([^"]*)".*/\1/p' <<<"$challenge" | head -n 1)
+		fi
+		if [ -z "${realm:-}" ]; then
+			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			return 1
+		fi
+		service=$(sed -nE 's/.*[[:space:],]service="([^"]*)".*/\1/p' <<<"$challenge" | head -n 1)
+		scope=$(sed -nE 's/.*[[:space:],]scope="([^"]*)".*/\1/p' <<<"$challenge" | head -n 1)
+		[ -z "$service" ] || token_args+=(--data-urlencode "service=$service")
+		[ -z "$scope" ] || token_args+=(--data-urlencode "scope=$scope")
+		http_request "$realm" "${token_args[@]}"
+		case "$HTTP_STATUS" in
+		2[0-9][0-9]) ;;
+		401 | 403)
+			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			return 1
+			;;
+		*) die "could not fetch registry token from $realm (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}" ;;
+		esac
+		token=$(jq -r '.token // .access_token // empty' <<<"$HTTP_BODY" 2>/dev/null || true)
+		if [ -z "$token" ]; then
+			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			return 1
+		fi
+		http_request "$url" "${args[@]}" -H "Authorization: Bearer $token"
+	fi
+	case "$HTTP_STATUS" in
+	2[0-9][0-9]) ;;
+	401 | 403)
+		warn "registry denied anonymous access to $ref (HTTP $HTTP_STATUS); skipping image update"
+		return 1
+		;;
+	*) die "could not resolve remote digest for $ref (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}" ;;
 	esac
+	digest=$(http_header_value "$HTTP_HEADERS" docker-content-digest)
+	[[ "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]] || die "registry returned invalid digest for $ref: ${digest:-<empty>}"
+	RESOLVED_DIGEST=${digest,,}
+}
+
+update_template_image() {
+	local name=$1 target_ref=$2 path="/v1/templates/$1" template_body current_ref target_base new_ref digest body
+	local needs_image=0 needs_entrypoint=0
+	if [ "$name" = "$created_template" ]; then
+		log "Agent37 template \"$name\" was just created; skipping redundant image update"
+		return 0
+	fi
+	if [ "$name" = "$template" ] && [ -n "$PRIMARY_TEMPLATE_BODY" ]; then
+		template_body=$PRIMARY_TEMPLATE_BODY
+	else
+		template_api GET "$path"
+		case "$HTTP_STATUS" in
+		2[0-9][0-9]) template_body=$HTTP_BODY ;;
+		404)
+			log "Agent37 template \"$name\" is not registered; skipping image update"
+			return 0
+			;;
+		*) die "could not check Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
+		esac
+	fi
+	current_ref=$(jq -r '.image_ref // empty' <<<"$template_body" 2>/dev/null || true)
+	target_base=$(image_ref_without_tag "$target_ref")
+	digest=$(image_ref_digest "$target_ref")
+	if [ -n "$digest" ]; then
+		new_ref=$target_ref
+	else
+		resolve_remote_digest "$target_ref" || return 0
+		digest=$RESOLVED_DIGEST
+		new_ref="${target_base}@${digest}"
+	fi
+	if [ "$(image_ref_without_tag "$current_ref")" != "$target_base" ] || [ "$(image_ref_digest "$current_ref")" != "$digest" ]; then
+		needs_image=1
+	fi
+	if [ "$name" = amp-orb ] && ! has_sleep_entrypoint "$template_body"; then
+		needs_entrypoint=1
+	fi
+	if [ "$needs_image" = 0 ] && [ "$needs_entrypoint" = 0 ]; then
+		log "Agent37 template \"$name\" is already up to date ($new_ref)"
+		return 0
+	fi
+	body=$(jq -cn --arg ref "$new_ref" --arg name "$name" --argjson img "$needs_image" --argjson ent "$needs_entrypoint" '
+		(if $img == 1 then {image_ref: $ref} else {} end)
+		+ (if $ent == 1 or ($name == "amp-orb" and $img == 1) then {entrypoint: ["sleep", "infinity"]} else {} end)
+	')
+	if [ "$needs_image" = 1 ]; then
+		log "updating Agent37 template \"$name\" to $new_ref (this can take a few minutes)"
+	else
+		log "updating Agent37 template \"$name\" entrypoint to sleep infinity"
+	fi
+	template_api PATCH "$path" "$body" 300
+	case "$HTTP_STATUS" in
+	2[0-9][0-9]) log "updated Agent37 template \"$name\"" ;;
+	*) die "could not update Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
+	esac
+}
+
+update_template_images() {
+	update_template_image amp-orb "$OFFICIAL_IMAGE_REF"
+	update_template_image amp-orb-arch "$ARCH_IMAGE_REF"
 }
 
 # Follow EnvironmentFile quoting and continuations without evaluating values.
@@ -563,19 +698,19 @@ load_existing_config() {
 
 check_template() {
 	local path problem=''
+	PRIMARY_TEMPLATE_BODY=''
 	path="/v1/templates/$(urlencode "$template")"
 	template_api GET "$path"
-	case "$TEMPLATE_STATUS" in
+	case "$HTTP_STATUS" in
 	2[0-9][0-9]) ;;
 	404) problem=missing ;;
-	*) die "could not check Agent37 template \"$template\" (HTTP $TEMPLATE_STATUS): $(template_error_detail)" ;;
+	*) die "could not check Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
 	esac
-	if [ -z "$problem" ] && [ "$image" = official ]; then
-		if ! jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"$TEMPLATE_BODY"; then
-			problem=entrypoint
-		fi
+	if [ -z "$problem" ] && [ "$image" = official ] && ! has_sleep_entrypoint; then
+		problem=entrypoint
 	fi
 	if [ -z "$problem" ]; then
+		PRIMARY_TEMPLATE_BODY=$HTTP_BODY
 		if [ "$image" = official ]; then
 			log "Agent37 template \"$template\" is registered with entrypoint sleep infinity"
 		else
@@ -586,14 +721,20 @@ check_template() {
 	if [ "$problem" = missing ]; then
 		create_template
 	else
-		patch_template_now
+		log "patching Agent37 template \"$template\" entrypoint to sleep infinity"
+		template_api PATCH "$path" '{"entrypoint":["sleep","infinity"]}' 30
+		case "$HTTP_STATUS" in
+		2[0-9][0-9]) log "patched Agent37 template \"$template\"" ;;
+		*) die "could not patch Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
+		esac
 		template_api GET "$path"
-		case "$TEMPLATE_STATUS" in
+		case "$HTTP_STATUS" in
 		2[0-9][0-9]) ;;
 		*) die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong" ;;
 		esac
-		jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"$TEMPLATE_BODY" ||
+		has_sleep_entrypoint ||
 			die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong"
+		PRIMARY_TEMPLATE_BODY=$HTTP_BODY
 		log "Agent37 template \"$template\" entrypoint is now sleep infinity"
 	fi
 }
@@ -604,7 +745,10 @@ gather_cleanup_config() {
 		prompt_value "Amp provider mode (personal/workspace)" "" cleanup_mode || true
 		case "$cleanup_mode" in
 		personal | workspace) ;;
-		*) printf 'Please enter personal or workspace.\n' >&2; cleanup_mode='' ;;
+		*)
+			printf 'Please enter personal or workspace.\n' >&2
+			cleanup_mode=''
+			;;
 		esac
 	done
 	if [ "$m2m_supplied" = 1 ] && [ "$cleanup_mode" != workspace ]; then
@@ -624,8 +768,9 @@ gather_cleanup_config() {
 				prompt_secret 'Amp M2M client secret' m2m_client_secret
 			fi
 		fi
-		[ -n "$m2m_client_id" ] && { [ "$missing_secret" = 0 ] || [ -n "$m2m_client_secret" ]; } ||
+		if [ -z "$m2m_client_id" ] || { [ "$missing_secret" = 1 ] && [ -z "$m2m_client_secret" ]; }; then
 			die 'workspace cleanup requires --m2m-client-id and AMP_M2M_CLIENT_SECRET'
+		fi
 		require_no_whitespace 'Amp M2M client ID' "$m2m_client_id"
 		return
 	fi
@@ -733,13 +878,11 @@ gather_instance_config() {
 }
 
 write_env() {
-	local upgrading=$1 tmp
+	local upgrading=$1 tmp=$TMP_DIR/env
 	if [ "$upgrading" = 1 ] && [ -z "$token" ] &&
 		{ [ "$cleanup_mode" != workspace ] || [ -z "$m2m_client_secret" ]; }; then
 		return 0
 	fi
-	tmp=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-env.XXXXXX")
-	tmp_env=$tmp
 	if [ "$upgrading" = 1 ] && [ -f "$ENV_FILE" ]; then
 		cat "$ENV_FILE" >"$tmp"
 		if [ -n "$(tail -c 1 "$ENV_FILE")" ]; then printf '\n' >>"$tmp"; fi
@@ -764,13 +907,10 @@ write_env() {
 	install -m 600 "$tmp" "$ENV_FILE"
 	config_updated=1
 	rm -f "$tmp"
-	tmp_env=''
 }
 
 write_config() {
-	local tmp
-	tmp=$(mktemp "${TMPDIR:-/tmp}/agent37-orb-config.XXXXXX")
-	tmp_config=$tmp
+	local tmp=$TMP_DIR/config.json
 	# Write only the values the user supplied and let the services fill defaults.
 	jq -s \
 		--arg api_key "$api_key" \
@@ -806,7 +946,6 @@ write_config() {
 		config_updated=1
 	fi
 	rm -f "$tmp"
-	tmp_config=''
 }
 
 install_files() {
@@ -878,34 +1017,35 @@ configure_cleanup_timer() {
 	fi
 }
 
-enable_units() {
+sync_units() {
+	local mode=$1
 	systemctl --user daemon-reload
-	systemctl --user enable --now "$SERVICE"
-	configure_cleanup_timer
-	if disk_grow_enabled; then
-		systemctl --user enable --now "$DISK_TIMER"
+	if [ "$mode" = enable ]; then
+		systemctl --user enable --now "$SERVICE"
 	else
-		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || true
+		systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
 	fi
-	if ! systemctl --user is-active --quiet "$SERVICE"; then
-		warn "the provider service is not active; check: systemctl --user status $SERVICE"
-	fi
-}
-
-restart_units() {
-	systemctl --user daemon-reload
-	systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
 	configure_cleanup_timer
 	if disk_grow_enabled; then
-		systemctl --user enable "$DISK_TIMER" 2>/dev/null || warn "could not enable $DISK_TIMER"
-		systemctl --user restart "$DISK_TIMER" 2>/dev/null || warn "could not restart $DISK_TIMER"
+		if [ "$mode" = enable ]; then
+			systemctl --user enable --now "$DISK_TIMER"
+		else
+			systemctl --user enable "$DISK_TIMER" 2>/dev/null || warn "could not enable $DISK_TIMER"
+			systemctl --user restart "$DISK_TIMER" 2>/dev/null || warn "could not restart $DISK_TIMER"
+		fi
+	elif [ "$mode" = enable ]; then
+		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || true
 	else
 		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || warn "could not disable $DISK_TIMER"
+	fi
+	if [ "$mode" = enable ] && ! systemctl --user is-active --quiet "$SERVICE"; then
+		warn "the provider service is not active; check: systemctl --user status $SERVICE"
 	fi
 }
 
 do_install() {
 	local existing=0 provider_unit_before=0 interactive=0
+	ensure_tmp_dir
 	check_source_files
 	check_install_dependencies
 	resolve_paths
@@ -914,6 +1054,9 @@ do_install() {
 	if [ "$non_interactive" = 0 ] && has_terminal; then interactive=1; fi
 	gather_config "$interactive" "$existing"
 	check_template
+	if [ "$update_images" = 1 ]; then
+		update_template_images
+	fi
 	if [ "$existing" = 1 ]; then
 		log "existing installation found; updating files"
 	else
@@ -934,9 +1077,9 @@ do_install() {
 		write_state "$linger_owned"
 	fi
 	if [ "$provider_unit_before" = 0 ]; then
-		enable_units
+		sync_units enable
 	else
-		restart_units
+		sync_units restart
 	fi
 	log "scripts installed in $DATA_DIR"
 	log "configuration in $CONFIG_DIR"
@@ -959,7 +1102,8 @@ do_uninstall() {
 		[ -e "$DATA_DIR" ] || [ -e "$RUNTIME_DIR" ] ||
 		[ -e "$TMP_STATE_DIR" ] || [ -e "$TMP_DISK_STATE_DIR" ] ||
 		[ -e "$UNIT_DIR/default.target.wants/$SERVICE" ] ||
-		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ]; then
+		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ] ||
+		[ -e "$UNIT_DIR/timers.target.wants/$CLEANUP_TIMER" ]; then
 		any=1
 	fi
 	for unit in "${UNITS[@]}"; do
