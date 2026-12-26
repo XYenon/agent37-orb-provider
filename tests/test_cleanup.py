@@ -51,6 +51,7 @@ class CleanupTest(unittest.TestCase):
         self.created = []
         self.create_keys = []
         self.drop_create_response = False
+        self.pid = 12345
         self.execs = []
         self.resizes = []
         self.oauth_requests = []
@@ -113,6 +114,8 @@ class CleanupTest(unittest.TestCase):
                 if self.path.endswith("/exec"):
                     test.execs.append(json.loads(body)["command"])
                     test.before_exec()
+                    if json.loads(body).get("background"):
+                        return self.reply(200, {"pid": test.pid})
                     return self.reply(200, {"exit_code": 0, "stdout": "/dev/vda 2097152 2000000 97152 96% /workspace\n"})
                 if self.path.endswith("/resize"):
                     test.resizes.append(json.loads(body))
@@ -329,6 +332,25 @@ class CleanupTest(unittest.TestCase):
         config = json.loads(self.config.read_text())
         config.update(options)
         self.config.write_text(json.dumps(config))
+
+    def test_background_check_waits_for_amp_and_rejects_zombies(self):
+        self.spawn()
+        proc = self.base / "proc" / str(self.pid)
+        proc.mkdir(parents=True)
+        check = self.execs[1].replace("/proc/", f"{self.base}/proc/")
+        for state, args, code in [("S", b"sh\0-c\0exec amp orb bootstrap\0", 2),
+                                  ("R", b"/usr/local/bin/amp\0orb\0bootstrap\0", 0),
+                                  ("Z", b"amp\0orb\0bootstrap\0", 1)]:
+            (proc / "stat").write_text(f"{self.pid} (amp) {state} 1 0")
+            (proc / "cmdline").write_bytes(args)
+            self.assertEqual(subprocess.run(["sh", "-c", check], capture_output=True).returncode, code)
+
+    def test_background_start_requires_pid(self):
+        self.pid = None
+        result = self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                 ORB_ID=ORB, ORB_TOKEN="test-orb-token")
+        self.assertIn("no valid pid", result)
+        self.assertEqual(len(self.execs), 1)
 
     def test_spawn_rejects_custom_templates(self):
         for template, mapping in [("other", {}), ("amp-orb", {"s": {"template": "other"}})]:

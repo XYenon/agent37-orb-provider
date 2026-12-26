@@ -413,36 +413,29 @@ export ORB_TOKEN=$(shell_quote "$ORB_TOKEN")"
 export AMP_URL=$(shell_quote "$AMP_URL")"
 	fi
 	cmd="$cmd
-nohup amp orb bootstrap </dev/null > $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>&1 &
-echo \"bootstrap started\""
+: > $(shell_quote "$CFG_BOOTSTRAP_LOG")
+exec amp orb bootstrap </dev/null >> $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>&1"
 	printf '%s' "$cmd"
 }
 
 bootstrap_check_command() {
+	local pid=$1
 	cat <<EOF
-found=
-for file in /proc/[0-9]*/cmdline; do
-  if tr '\000' ' ' < "\$file" 2>/dev/null | grep -q "[a]mp orb bootstrap"; then
-    found=1
-    break
-  fi
-done
-if [ -z "\$found" ]; then
-  echo "bootstrap process is not running"
-  tail -n 50 $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>/dev/null || true
-  exit 1
-fi
-echo "bootstrap is running"
+state=\$(sed 's/^.*) //;s/ .*//' /proc/$pid/stat 2>/dev/null)
+case "\$state" in
+  ''|Z|X) tail -n 50 $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>/dev/null; exit 1 ;;
+esac
+tr '\000' ' ' < /proc/$pid/cmdline | grep -Eq '(^|/)amp orb bootstrap $' || exit 2
 EOF
 }
 
 check_bootstrap() {
-	local id=$1 deadline check_name result='' timeout exit_code
+	local id=$1 pid=$2 deadline check_name result='' timeout exit_code
 	timeout=$(clamp_timeout "$CFG_BOOTSTRAP_CHECK_TIMEOUT_SECONDS")
 	deadline=$(($(date +%s) + timeout))
 	while [ "$(date +%s)" -lt "$deadline" ]; do
 		check_name="amp-bootstrap-check-$(date +%s)-$RANDOM"
-		retry_exec_or_die "$id" "$(bootstrap_check_command)" "$check_name"
+		retry_exec_or_die "$id" "$(bootstrap_check_command "$pid")" "$check_name"
 		result=$HTTP_BODY
 		# A body without an exit_code is not a success: stop instead of polling a
 		# response this script does not understand.
@@ -453,6 +446,7 @@ check_bootstrap() {
 		if [ "$exit_code" -eq 0 ]; then
 			return 0
 		fi
+		[ "$exit_code" -eq 2 ] || break
 		check_budget
 		sleep 2
 	done
@@ -460,19 +454,13 @@ check_bootstrap() {
 }
 
 start_bootstrap() {
-	local id=$1 run_name result exit_code
+	local id=$1 run_name pid
 	run_name="amp-bootstrap-$(date +%s)-$RANDOM"
 	log "starting amp orb bootstrap in $id"
-	retry_exec_or_die "$id" "$(bootstrap_command)" "$run_name"
-	result=$HTTP_BODY
-	exit_code=$(jq -r '.exit_code' <<<"$result" 2>/dev/null) || exit_code=''
-	if [[ ! "$exit_code" =~ ^-?[0-9]+$ ]]; then
-		die "bootstrap start returned no exit_code: $result"
-	fi
-	if [ "$exit_code" -ne 0 ]; then
-		die "bootstrap start exited $exit_code: $(jq -r '.stderr // .stdout // ""' <<<"$result")"
-	fi
-	check_bootstrap "$id"
+	retry_exec_or_die "$id" "$(bootstrap_command)" "$run_name" true
+	pid=$(jq -r '.pid // empty' <<<"$HTTP_BODY")
+	[[ $pid =~ ^[1-9][0-9]*$ ]] || die 'bootstrap start returned no valid pid'
+	check_bootstrap "$id" "$pid"
 	log "bootstrap is running in $id"
 }
 

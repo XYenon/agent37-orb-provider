@@ -161,10 +161,10 @@ api() {
 }
 
 exec_api() {
-	local id=$1 command=$2 name=${3-}
+	local id=$1 command=$2 name=$3 background=${4:-false}
 	local body
-	body=$(jq -n --arg command "$command" --arg name "$name" \
-		'{command:$command} + (if $name != "" then {name:$name} else {} end)') ||
+	body=$(jq -n --arg command "$command" --arg name "$name" --argjson background "$background" \
+		'{command:$command, name:$name, background:$background}') ||
 		die "failed to build exec request"
 	http_request POST "$CFG_EXEC_BASE/v1/instances/$id/exec" "X-Agent37-Key: $CFG_API_KEY" "$body"
 	debug "exec $id -> $HTTP_STATUS"
@@ -196,11 +196,10 @@ retry_request() {
 # Retry an exec while Agent37 says to. A terminal failure is logged here and
 # reported as a nonzero return, so the caller decides whether it is fatal.
 retry_exec() {
-	local id=$1 command=$2 name=${3-}
 	local attempt=1 delay=1 code pause
 	while :; do
 		budget_check
-		exec_api "$id" "$command" "$name"
+		exec_api "$@"
 		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
 			return 0
 		fi
