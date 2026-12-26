@@ -22,8 +22,10 @@ class InstallUpgradeTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         home = Path(temp.name)
         units = home / "systemd/user"
+        self.units = units
+        self.data = home / "data"
         units.mkdir(parents=True)
-        (units / SERVICE).write_text("# Pre-cleanup provider service\n")
+        (units / SERVICE).write_text("# Provider service from an earlier release\n")
         config_dir = home / "agent37-orb-provider"
         config_dir.mkdir()
         self.config = config_dir / "config.json"
@@ -53,10 +55,11 @@ printf 200""",
             script = tools / name
             script.write_text(f"#!/bin/sh\n{body}\n")
             script.chmod(0o755)
+        (home / "tmp").mkdir()
         self.env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home),
+                        TMPDIR=str(home / "tmp"), XDG_RUNTIME_DIR=str(home / "run"),
                         XDG_DATA_HOME=str(home / "data"), SYSTEMCTL_LOG=str(self.systemctl_log),
                         PATH=f"{tools}:{os.environ['PATH']}")
-        self.env.pop("AMP_M2M_CLIENT_SECRET", None)
 
     def upgrade(self, *options):
         return subprocess.run(
@@ -96,48 +99,63 @@ printf 200""",
         result = self.upgrade()
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_personal_upgrade_checks_login_at_the_configured_origin(self):
-        self.config.write_text(json.dumps({"agent37_api_key": "test-key",
-                                          "cleanup": {"amp_base": "https://amp.example.test/"}}))
-        self.amp.write_text('''#!/bin/sh
-[ "$AMP_URL" = https://amp.example.test ] || exit 1
-if [ "$1 $2" = 'account list' ]; then printf '%s\\n' '{"accounts":[{}]}'; fi
-''')
-        result = self.upgrade("--cleanup-mode", "personal")
+    def test_upgrade_rejects_the_removed_cleanup_options(self):
+        for option in ("--cleanup", "--no-cleanup", "--cleanup-mode", "--m2m-client-id"):
+            with self.subTest(option=option):
+                result = self.upgrade(option)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"unknown option: {option}", result.stderr)
+
+    def test_upgrade_keeps_saved_configuration_and_env(self):
+        result = self.upgrade()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.config.read_text())["cleanup"]["mode"], "personal")
+        self.assertNotIn("archive cleanup", result.stdout)
+        self.assertFalse(list(self.units.glob("agent37-orb-provider-cleanup*")))
+        self.assertEqual(json.loads(self.config.read_text()), {"agent37_api_key": "test-key"})
+        self.assertEqual(self.env_file.read_text(), "AMP_ORB_PROVIDER_TOKEN=old-token\n")
 
-    def test_workspace_upgrade_keeps_credentials_in_the_provider_env(self):
-        result = self.upgrade("--cleanup-mode", "workspace", "--m2m-client-id", "test-client")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("workspace cleanup requires", result.stderr)
-
-        self.env["AMP_M2M_CLIENT_SECRET"] = "test secret"
-        result = self.upgrade("--cleanup-mode", "workspace", "--m2m-client-id", "test-client")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        saved = self.env_file.read_text()
-        self.assertIn("AMP_ORB_PROVIDER_TOKEN=old-token\n", saved)
-        self.assertIn('AMP_M2M_CLIENT_SECRET="test secret"\n', saved)
-        self.assertEqual(json.loads(self.config.read_text())["cleanup"], {
-            "mode": "workspace", "m2m_client_id": "test-client",
-        })
-
-        del self.env["AMP_M2M_CLIENT_SECRET"]
         result = self.upgrade("--region", "eu")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.env_file.read_text(), saved)
+        self.assertEqual(json.loads(self.config.read_text()),
+                         {"agent37_api_key": "test-key", "region": "eu"})
+        self.assertEqual(self.env_file.read_text(), "AMP_ORB_PROVIDER_TOKEN=old-token\n")
 
-    def test_legacy_upgrade_command_can_disable_cleanup(self):
-        result = subprocess.run(
-            ["bash", ROOT / "install.sh", "upgrade", "--non-interactive", "--no-update-images",
-             "--no-cleanup"],
-            env=self.env, capture_output=True, text=True, timeout=10,
-        )
+    def uninstall(self):
+        return subprocess.run(["bash", ROOT / "install.sh", "uninstall", "--yes"],
+                              env=self.env, capture_output=True, text=True, timeout=10)
+
+    def test_install_and_uninstall_remove_the_cleanup_timer_of_earlier_releases(self):
+        wants = self.units / "timers.target.wants"
+        legacy = [self.units / "agent37-orb-provider-cleanup.timer",
+                  self.units / "agent37-orb-provider-cleanup.service",
+                  wants / "agent37-orb-provider-cleanup.timer",
+                  self.data / "agent37-orb-provider/cleanup.sh"]
+        for command, run in (("install", self.upgrade), ("uninstall", self.uninstall)):
+            with self.subTest(command=command):
+                for path in legacy:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("# earlier release\n")
+                result = run()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for path in legacy:
+                    self.assertFalse(path.exists(), path)
+                self.assertIn("removed the archive cleanup timer from an earlier release",
+                              result.stdout + result.stderr)
+                calls = self.systemctl_log.read_text().splitlines()
+                self.assertIn("--user disable --now agent37-orb-provider-cleanup.timer", calls)
+                self.assertIn("--user stop agent37-orb-provider-cleanup.service", calls)
+
+    def test_legacy_cleanup_wants_symlink_alone_is_detected(self):
+        (self.units / SERVICE).unlink()
+        shutil.rmtree(self.config.parent)
+        wants = self.units / "timers.target.wants" / "agent37-orb-provider-cleanup.timer"
+        wants.parent.mkdir(parents=True, exist_ok=True)
+        wants.symlink_to("../" + wants.name)
+        result = self.uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIs(json.loads(self.config.read_text())["cleanup"]["enabled"], False)
-        calls = self.systemctl_log.read_text().splitlines()
-        self.assertIn("--user disable --now agent37-orb-provider-cleanup.timer", calls)
-        self.assertIn("--user stop agent37-orb-provider-cleanup.service", calls)
+        self.assertFalse(wants.is_symlink())
+        self.assertIn("removed the archive cleanup timer from an earlier release",
+                      result.stdout + result.stderr)
 
 
 class UpdateImagesTest(unittest.TestCase):
@@ -412,7 +430,6 @@ exec "$real_curl" "$@"
             AGENT37_API_BASE=f"http://127.0.0.1:{self.server.server_address[1]}",
             PATH=f"{tools}:{os.environ['PATH']}",
         )
-        self.env.pop("AMP_M2M_CLIENT_SECRET", None)
 
     def run_install(self, *args):
         return subprocess.run(

@@ -1,0 +1,318 @@
+import json
+import os
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ORB = "amp-01234567-89ab-4000-8000-0123456789ab"
+INSTANCE = "abcd123456"
+
+
+class Agent37Case(unittest.TestCase):
+    """Runs the provider scripts against a fake Agent37 API."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name)
+        self.config = self.base / "agent37-orb-provider" / "config.json"
+        self.config.parent.mkdir()
+        self.runtime = self.base / "runtime"
+        self.env = dict(os.environ, HOME=folder.name, XDG_CONFIG_HOME=folder.name,
+                        XDG_STATE_HOME=folder.name, XDG_RUNTIME_DIR=str(self.runtime))
+        self.env.pop("RUNTIME_DIRECTORY", None)
+        self.env.pop("STATE_DIRECTORY", None)
+        self.pid = 12345
+        self.instance = {"id": INSTANCE, "status": "stopped", "mount_path": "/home/user/workspace", "metadata": {
+            "amp_orb_id": ORB,
+        }}
+        self.list_status = None
+        self.before_exec = lambda: None
+        self.raw_instance_list = None
+        self.created = []
+        self.create_keys = []
+        # (status, instance[, error body]) answers for coming creates: 0 drops the connection.
+        self.create_replies = []
+        self.execs = []
+        # Returns (exit_code, stdout, stderr) for an exec the test runs itself.
+        self.exec_reply = None
+        self.resizes = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def reply(self, status, data):
+                if status == 0:
+                    self.close_connection = True
+                    return
+                self.send_response(status)
+                self.end_headers()
+                try:
+                    self.wfile.write(data if isinstance(data, bytes) else json.dumps(data).encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    # The lock-budget test deliberately lets the client time out.
+                    pass
+
+            def do_GET(self):
+                if self.headers.get("Authorization") != "Bearer agent37-test-key":
+                    return self.reply(401, {})
+                if self.path == "/v1/instances":
+                    if test.raw_instance_list is not None:
+                        return self.reply(200, test.raw_instance_list)
+                    instances = [test.instance] if test.instance else []
+                    if instances and test.list_status:
+                        instances = [dict(test.instance, status=test.list_status)]
+                    return self.reply(200, {"data": instances})
+                if self.path == "/v1/instances/" + INSTANCE:
+                    return self.reply(200, test.instance) if test.instance else self.reply(404, {})
+                self.reply(404, {})
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path == "/v1/instances":
+                    test.created.append(json.loads(body))
+                    test.create_keys.append(self.headers.get("Idempotency-Key"))
+                    if test.create_replies:
+                        reply = test.create_replies.pop(0)
+                        status, leftover = reply[0], reply[1]
+                        error = reply[2] if len(reply) > 2 else {"error": {"code": "no_capacity"}}
+                        if leftover is not None:
+                            test.instance = leftover
+                        return self.reply(status, error)
+                    test.instance = dict(test.created[-1], id=INSTANCE, status="running")
+                    return self.reply(201, test.instance)
+                if self.path.endswith(("/start", "/restart", "/stop")):
+                    action = self.path.rsplit("/", 1)[-1]
+                    test.instance["status"] = "stopped" if action == "stop" else "running"
+                    return self.reply(200, {})
+                if self.path.endswith("/exec"):
+                    request = json.loads(body)
+                    command = request["command"]
+                    test.execs.append(command)
+                    test.before_exec()
+                    run = test.exec_reply(command) if test.exec_reply else None
+                    if request["background"]:
+                        return self.reply(200, {"pid": test.pid})
+                    if run is not None:
+                        return self.reply(200, {"exit_code": run[0], "stdout": run[1], "stderr": run[2]})
+                    return self.reply(200, {"exit_code": 0, "stdout": "/dev/vda 2097152 2000000 97152 96% /workspace\n"})
+                if self.path.endswith("/resize"):
+                    test.resizes.append(json.loads(body))
+                    return self.reply(200, {})
+                self.reply(404, {})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        url = f"http://127.0.0.1:{self.server.server_port}"
+        self.config.write_text(json.dumps({
+            "api_base": url, "exec_base": url, "agent37_api_key": "agent37-test-key",
+        }))
+
+    def set_config(self, **options):
+        config = json.loads(self.config.read_text())
+        self.config.write_text(json.dumps(dict(config, **options)))
+
+    def run_script(self, script, success=True, **env):
+        result = subprocess.run(
+            ["bash", ROOT / script], env=dict(self.env, **env), capture_output=True,
+            text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def spawn(self, orb=ORB, success=True):
+        env = dict(ORB_OPERATION="spawn", ORB_ID=orb, ORB_TOKEN="test-orb-token",
+                   RUNTIME_DIRECTORY=str(self.runtime / "agent37-orb-provider"))
+        return self.run_script("dispatch.sh", success=success, **env)
+
+
+class DispatchTest(Agent37Case):
+    def test_create_reuses_key_and_body_after_lost_response(self):
+        self.instance = None
+        self.create_replies = [(0, None)]
+        self.set_config(cache_dirs=[])
+        self.spawn()
+        self.assertEqual(self.create_keys, [ORB, ORB])
+        self.assertEqual(self.created[0], self.created[1])
+        self.assertEqual(self.created[0]["env"]["ORB_CACHE_DIRS"], "")
+
+    def test_disk_grow_uses_instance_mount_and_shape_limit(self):
+        self.instance.update(status="running", template="amp-orb", mount_path="/data volume")
+        for kind, memory, expected in [("vm", 4, 60), ("performance", 4, 60), ("vm", 8, 63)]:
+            self.instance.update(type=kind, resources={"cpu": 2, "memory": memory, "disk": 58})
+            self.run_script("disk-grow.sh")
+            self.assertIn("df -P -k '/data volume'", self.execs[-1])
+            self.assertEqual(self.resizes[-1], {"disk": expected})
+        del self.instance["mount_path"]
+        self.run_script("disk-grow.sh")
+        self.assertEqual(len(self.execs), 3)
+
+    def test_spawn_relocates_default_cache_dirs_through_the_mounted_disk(self):
+        self.spawn()
+        bootstrap = self.execs[0]
+        self.assertIn("mkdir -p '/home/user/workspace/.orb-cache'", bootstrap)
+        self.assertIn("sh /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh", bootstrap)
+        self.assertNotIn(".orb-cache/boot.sh", bootstrap)
+        defaults = json.loads((ROOT / "config.example.json").read_text())["cache_dirs"]
+        self.assertIn("set -- " + " ".join(f"'{path}'" for path in defaults), bootstrap)
+        self.assertNotIn("link_cache_dir()", bootstrap)
+        self.assertIn(": > '/home/user/.amp-bootstrap.log'", bootstrap)
+        self.assertIn("exec amp orb bootstrap </dev/null >> '/home/user/.amp-bootstrap.log' 2>&1",
+                      bootstrap)
+
+    def test_background_check_waits_for_amp_and_rejects_zombies(self):
+        self.spawn()
+        proc = self.base / "proc" / str(self.pid)
+        proc.mkdir(parents=True)
+        check = self.execs[1].replace("/proc/", f"{self.base}/proc/")
+        for state, args, code in [("S", b"sh\0-c\0exec amp orb bootstrap\0", 2),
+                                  ("R", b"/usr/local/bin/amp\0orb\0bootstrap\0", 0),
+                                  ("Z", b"amp\0orb\0bootstrap\0", 1)]:
+            (proc / "stat").write_text(f"{self.pid} (amp) {state} 1 0")
+            (proc / "cmdline").write_bytes(args)
+            self.assertEqual(subprocess.run(["sh", "-c", check], capture_output=True).returncode, code)
+
+    def test_background_start_requires_pid(self):
+        self.pid = None
+        result = self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                 ORB_ID=ORB, ORB_TOKEN="test-orb-token")
+        self.assertIn("no valid pid", result)
+        self.assertEqual(len(self.execs), 1)
+
+    def test_spawn_skips_relocation_without_an_instance_mount(self):
+        del self.instance["mount_path"]
+        self.spawn()
+        self.assertNotIn(".orb-cache", self.execs[0])
+        self.assertIn("exec amp orb bootstrap", self.execs[0])
+
+    def test_spawn_rejects_custom_templates(self):
+        for template, mapping in [("other", {}), ("amp-orb", {"s": {"template": "other"}})]:
+            self.set_config(template=template, orb_type_map=mapping)
+            result = self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                     ORB_ID=ORB, ORB_TOKEN="test-orb-token", ORB_TYPE="s")
+            self.assertIn("template must be amp-orb or amp-orb-arch", result)
+            self.assertEqual(self.execs, [])
+
+    def test_spawn_command_relocates_caches_when_executed(self):
+        home = self.base / "orb-home"
+        home.mkdir()
+        mount = self.base / "orb-mount"
+        mount.mkdir()
+        log = self.base / "bootstrap.log"
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        amp = bin_dir / "amp"
+        amp.write_text("#!/bin/sh\necho \"bootstrap $*\" >>\"$BOOTSTRAP_LOG\"\n")
+        amp.chmod(0o755)
+        old = home / ".cache" / "go-build" / "old"
+        old.parent.mkdir(parents=True)
+        old.write_text("stale")
+        self.instance["mount_path"] = str(mount)
+        self.set_config(mount_path=str(self.base / "different-mount"), bootstrap_log=str(log),
+                           cache_dirs=[".cache", "my cache"])
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}",
+                   BOOTSTRAP_LOG=str(self.base / "amp.log"))
+        baked = self.base / "bootstrap-cache.sh"
+
+        def execute(command):
+            command = command.replace("export HOME=/home/user", f"export HOME={home}")
+            command = command.replace("/usr/local/lib/agent37-orb-cache/bootstrap-cache.sh", str(baked))
+            result = subprocess.run(["sh", "-c", command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("bootstrap orb bootstrap", (self.base / "amp.log").read_text())
+
+        self.spawn()
+        self.assertNotIn("different-mount", self.execs[0])
+        execute(self.execs[0])
+        self.assertFalse((home / ".cache").is_symlink())
+        self.assertIn("bootstrap-cache.sh", log.read_text())
+        baked.symlink_to(ROOT / "bootstrap-cache.sh")
+        execute(self.execs[0])
+        self.assertEqual(os.readlink(home / ".cache"), str(mount / ".orb-cache" / ".cache"))
+        self.assertTrue((mount / ".orb-cache" / "my cache").is_dir())
+        self.assertFalse((mount / ".orb-cache" / "bootstrap-cache.sh").exists())
+        self.assertEqual((mount / ".orb-cache" / "cache_dirs").read_text(),
+                         ".cache\nmy cache\n")
+        self.assertEqual(old.read_text(), "stale")
+        self.assertIn("cache relocated:", log.read_text())
+        self.execs.clear()
+        self.set_config(cache_dirs=["user's cache"])
+        self.spawn()
+        execute(self.execs[0])
+        self.assertTrue((home / "user's cache").is_symlink())
+        self.assertEqual((mount / ".orb-cache/cache_dirs").read_text(), "user's cache\n")
+
+    def test_spawn_cache_dirs_can_be_disabled_and_invalid_values_are_rejected(self):
+        self.set_config(cache_dirs=[])
+        self.spawn()
+        self.assertNotIn("bootstrap-cache.sh", self.execs[0])
+        self.assertIn("list='/home/user/workspace/.orb-cache'/cache_dirs", self.execs[0])
+
+        self.execs.clear()
+        for value in ("not-a-list", [""], ["ok", "line\nbreak"]):
+            with self.subTest(value=value):
+                self.set_config(cache_dirs=value)
+                self.assertIn("cache_dirs in",
+                              self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                              ORB_ID=ORB, ORB_TOKEN="test-orb-token"))
+        for value in (["../escape"], ["/"], ["/tmp/"], ["a/../b"], ["//tmp"]):
+            with self.subTest(value=value):
+                self.set_config(cache_dirs=value)
+                self.assertIn("cache_dirs entries must be paths without . or .. components",
+                              self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                              ORB_ID=ORB, ORB_TOKEN="test-orb-token"))
+        self.execs.clear()
+        self.set_config(cache_dirs=["/tmp", ".cache"])
+        self.spawn()
+        self.assertIn("set -- '/tmp' '.cache'", self.execs[0])
+        self.assertEqual(self.created, [])
+
+    def test_spawn_rejects_empty_and_multiple_instance_list_documents(self):
+        for body in (b"", b'{"data":[]} {"data":[]}'):
+            with self.subTest(body=body):
+                self.raw_instance_list = body
+                self.assertIn("invalid instance list", self.run_script(
+                    "dispatch.sh", success=False, ORB_OPERATION="spawn", ORB_ID=ORB,
+                    ORB_TOKEN="test-orb-token"))
+                self.assertEqual(self.created, [])
+
+class DiskGrowTest(Agent37Case):
+    def test_disk_grow_checks_running_state_before_exec(self):
+        self.instance.update(template="amp-orb", resources={"cpu": 2, "memory": 4, "disk": 2})
+        self.list_status = "running"
+        self.instance["status"] = "sleeping"
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.execs, [])
+        self.instance["status"] = "running"
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.resizes, [{"disk": 7}])
+
+    def test_slow_disk_exec_releases_orb_lock_without_resizing(self):
+        self.set_config(lock_wait_seconds=1, api_timeout_seconds=3)
+        self.instance.update(status="running", template="amp-orb",
+                             resources={"cpu": 2, "memory": 4, "disk": 2})
+        release_exec = threading.Event()
+        self.before_exec = lambda: release_exec.wait(2)
+        try:
+            self.assertIn("cannot read /home/user/workspace usage", self.run_script("disk-grow.sh"))
+            self.assertEqual(len(self.execs), 1)
+            self.assertEqual(self.resizes, [])
+            self.spawn()
+            self.assertEqual(self.created, [])
+        finally:
+            release_exec.set()
+
+
+if __name__ == "__main__":
+    unittest.main()

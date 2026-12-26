@@ -63,11 +63,5 @@
   "lock_wait_seconds": 60,
   "budget_seconds": 270,
   "debug": false,
-  "disk_grow": {"enabled": true, "step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false},
-  "cleanup": {
-    "enabled": true,
-    "mode": "personal",
-    "retention_days": 7,
-    "dry_run": false
-  }
+  "disk_grow": {"enabled": true, "step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false}
 }

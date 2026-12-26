@@ -30,11 +30,13 @@ ARCH_IMAGE_REF='ghcr.io/xyenon/arch-orb:latest'
 SERVICE=agent37-orb-provider.service
 DISK_SERVICE=agent37-orb-provider-disk-grow.service
 DISK_TIMER=agent37-orb-provider-disk-grow.timer
-CLEANUP_SERVICE=agent37-orb-provider-cleanup.service
-CLEANUP_TIMER=agent37-orb-provider-cleanup.timer
-UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER" "$CLEANUP_SERVICE" "$CLEANUP_TIMER")
-SCRIPTS=(common.sh dispatch.sh disk-grow.sh cleanup.sh)
 IMAGE_FILES=(bootstrap-cache.sh orb-entrypoint.sh hooks/post-image-update.sh hooks/post-restart.sh)
+UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER")
+SCRIPTS=(common.sh dispatch.sh disk-grow.sh)
+# Earlier releases ran an hourly archive cleanup of their own. Amp's Idle Orb Cleanup
+# replaces it, so an install or an uninstall removes what is left of it.
+LEGACY_CLEANUP_TIMER=agent37-orb-provider-cleanup.timer
+LEGACY_CLEANUP_SERVICE=agent37-orb-provider-cleanup.service
 ENV_EXAMPLE=''
 
 USER_NAME=${USER:-$(id -un)}
@@ -60,12 +62,6 @@ type_given=0
 resources_given=0
 disk_grow=1
 disk_grow_given=0
-archive_cleanup=1
-archive_cleanup_given=0
-cleanup_mode=''
-m2m_client_id=''
-m2m_client_secret=${AMP_M2M_CLIENT_SECRET:-}
-unset AMP_M2M_CLIENT_SECRET
 config_updated=0
 update_images=1
 update_images_given=0
@@ -118,10 +114,6 @@ Install options:
   --resources SHAPE      Default CPU:MEMORY:DISK, e.g. 4:8:5
   --disk-grow            Grow orb disks automatically (default)
   --no-disk-grow         Do not grow orb disks automatically
-  --cleanup              Reclaim archived sandboxes automatically (default)
-  --no-cleanup           Do not reclaim archived sandboxes automatically
-  --cleanup-mode MODE    Personal or workspace authentication (personal/workspace)
-  --m2m-client-id ID     Workspace M2M client ID; set AMP_M2M_CLIENT_SECRET in the environment
   --update-images        Update amp-orb and amp-orb-arch templates to the latest digest (default)
   --no-update-images     Do not update Agent37 template images
   --no-install-amp       Do not install the Amp CLI when it is missing (default: install)
@@ -163,9 +155,6 @@ fi
 parse_config_option() {
 	local name=${1#--}
 	[ -n "$2" ] || die "--$name requires a nonempty value"
-	if [ "$name" = cleanup-mode ] && [ "$2" != personal ] && [ "$2" != workspace ]; then
-		die '--cleanup-mode must be personal or workspace'
-	fi
 	printf -v "${name//-/_}" '%s' "$2"
 	case "$name" in
 	region | type | resources) printf -v "${name}_given" 1 ;;
@@ -175,12 +164,12 @@ parse_config_option() {
 
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--token | --api-key | --image | --region | --type | --resources | --cleanup-mode | --m2m-client-id)
+	--token | --api-key | --image | --region | --type | --resources)
 		[ $# -ge 2 ] && [[ "$2" != --* ]] || die "$1 requires a value"
 		parse_config_option "$1" "$2"
 		shift 2
 		;;
-	--token=* | --api-key=* | --image=* | --region=* | --type=* | --resources=* | --cleanup-mode=* | --m2m-client-id=*)
+	--token=* | --api-key=* | --image=* | --region=* | --type=* | --resources=*)
 		parse_config_option "${1%%=*}" "${1#*=}"
 		shift
 		;;
@@ -188,13 +177,6 @@ while [ $# -gt 0 ]; do
 		disk_grow=1
 		if [ "$1" = --no-disk-grow ]; then disk_grow=0; fi
 		disk_grow_given=1
-		config_option_seen=1
-		shift
-		;;
-	--cleanup | --no-cleanup)
-		archive_cleanup=1
-		if [ "$1" = --no-cleanup ]; then archive_cleanup=0; fi
-		archive_cleanup_given=1
 		config_option_seen=1
 		shift
 		;;
@@ -264,6 +246,12 @@ resolve_paths() {
 	CONFIG_DIR=$XDG_CONFIG_HOME/agent37-orb-provider
 	DATA_DIR=$XDG_DATA_HOME/agent37-orb-provider
 	UNIT_DIR=$XDG_CONFIG_HOME/systemd/user
+	LEGACY_CLEANUP_FILES=(
+		"$UNIT_DIR/$LEGACY_CLEANUP_TIMER"
+		"$UNIT_DIR/$LEGACY_CLEANUP_SERVICE"
+		"$UNIT_DIR/timers.target.wants/$LEGACY_CLEANUP_TIMER"
+		"$DATA_DIR/cleanup.sh"
+	)
 	CONFIG_FILE=$CONFIG_DIR/config.json
 	ENV_FILE=$CONFIG_DIR/env
 	STATE_FILE=$DATA_DIR/install-state
@@ -827,10 +815,9 @@ load_existing_config() {
 	local interactive=$1
 	local -a saved
 	mapfile -t saved < <(jq -r '[.agent37_api_key, .template, .region, .type,
-		(.resources | if . == null then null else tojson end), .disk_grow.enabled,
-		.cleanup.enabled, .cleanup.mode, .cleanup.m2m_client_id]
+		(.resources | if . == null then null else tojson end), .disk_grow.enabled]
 		| .[] | if . == null then "" else . end' "$CONFIG_FILE")
-	[ "${#saved[@]}" = 9 ] || die "cannot read configuration from $CONFIG_FILE"
+	[ "${#saved[@]}" = 6 ] || die "cannot read configuration from $CONFIG_FILE"
 	api_key=${api_key:-${saved[0]}}
 	if [ -z "$image" ]; then
 		template=${saved[1]}
@@ -844,78 +831,10 @@ load_existing_config() {
 	type=${type:-${saved[3]}}
 	resources=${resources:-${saved[4]}}
 	disk_configured=${saved[5]}
-	cleanup_configured=${saved[6]}
-	if [ "$archive_cleanup_given" = 0 ] && [ "$cleanup_configured" = false ]; then archive_cleanup=0; fi
-	saved_cleanup_mode=${saved[7]}
-	cleanup_mode=${cleanup_mode:-$saved_cleanup_mode}
-	m2m_client_id=${m2m_client_id:-${saved[8]}}
-}
-
-gather_cleanup_config() {
-	local interactive=$1 saved_cleanup_mode=$2 m2m_supplied=$3 amp_cli accounts
-	while [ "$interactive" = 1 ] && [ -z "$cleanup_mode" ]; do
-		prompt_value "Amp provider mode (personal/workspace)" "" cleanup_mode || true
-		case "$cleanup_mode" in
-		personal | workspace) ;;
-		*)
-			printf 'Please enter personal or workspace.\n' >&2
-			cleanup_mode=''
-			;;
-		esac
-	done
-	if [ "$m2m_supplied" = 1 ] && [ "$cleanup_mode" != workspace ]; then
-		die 'M2M credentials require --cleanup-mode workspace'
-	fi
-	if [ "$cleanup_mode" = workspace ]; then
-		local missing_secret=0
-		if [ -z "$m2m_client_secret" ] && { [ ! -f "$CONFIG_FILE" ] || ! env_value_present AMP_M2M_CLIENT_SECRET; }; then
-			missing_secret=1
-		fi
-		if [ "$interactive" = 1 ] && { [ -z "$m2m_client_id" ] || [ "$missing_secret" = 1 ]; }; then
-			log 'Use an Amp workspace M2M client with the amp.api:threads.meta:read scope.'
-			while [ -z "$m2m_client_id" ]; do
-				prompt_value 'Amp M2M client ID' '' m2m_client_id || printf 'Value cannot be empty.\n' >&2
-			done
-			if [ "$missing_secret" = 1 ]; then
-				prompt_secret 'Amp M2M client secret' m2m_client_secret
-			fi
-		fi
-		if [ -z "$m2m_client_id" ] || { [ "$missing_secret" = 1 ] && [ -z "$m2m_client_secret" ]; }; then
-			die 'workspace cleanup requires --m2m-client-id and AMP_M2M_CLIENT_SECRET'
-		fi
-		require_no_whitespace 'Amp M2M client ID' "$m2m_client_id"
-		return
-	fi
-	[ "$cleanup_mode" = personal ] && [ "$saved_cleanup_mode" != personal ] || return 0
-	amp_cli=$HOME_DIR/.local/bin/amp
-	if [ ! -x "$amp_cli" ]; then
-		amp_cli=$(type -P amp) || die 'the Amp CLI was not found'
-	fi
-	local amp_base=https://ampcode.com
-	if [ -f "$CONFIG_FILE" ]; then
-		amp_base=$(jq -r '.cleanup.amp_base // "https://ampcode.com"' "$CONFIG_FILE") ||
-			die "cannot read the Amp origin from $CONFIG_FILE"
-	fi
-	local -a amp_account=(env -u AMP_API_KEY "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_DATA_HOME=$XDG_DATA_HOME"
-		"AMP_URL=${amp_base%/}" "$amp_cli")
-	local -a search=("${amp_account[@]}" threads search 'author:me' --limit 1 --json)
-	accounts=$("${amp_account[@]}" account list --json </dev/null) || die 'cannot check saved Amp accounts'
-	jq -e '(.accounts | type) == "array"' <<<"$accounts" >/dev/null || die 'invalid Amp account list'
-	if ! jq -e '.accounts | length > 0' <<<"$accounts" >/dev/null ||
-		! "${search[@]}" </dev/null >/dev/null 2>&1; then
-		[ "$interactive" = 1 ] || die 'run amp login as the provider user before installing with --cleanup-mode personal'
-		log 'Sign in to the Amp account that owns the personal provider.'
-		"${amp_account[@]}" login </dev/tty >/dev/tty 2>&1 || die 'Amp login failed'
-		"${search[@]}" </dev/null >/dev/null ||
-			die 'the Amp account could not search threads after login'
-	fi
 }
 
 gather_config() {
-	local interactive=$1 existing=$2 missing='' disk_configured='' cleanup_configured='' saved_cleanup_mode=''
-	local cleanup_auth_given=0 m2m_supplied=0
-	if [ -n "$m2m_client_id$m2m_client_secret" ]; then m2m_supplied=1; fi
-	if [ -n "$cleanup_mode" ] || [ "$m2m_supplied" = 1 ]; then cleanup_auth_given=1; fi
+	local interactive=$1 existing=$2 missing='' disk_configured=''
 	if [ "$existing" = 1 ]; then load_existing_config "$interactive"; fi
 	if [ -z "$token" ] && { [ "$existing" = 0 ] || ! env_value_present AMP_ORB_PROVIDER_TOKEN; }; then
 		if [ "$interactive" = 1 ]; then
@@ -938,17 +857,6 @@ gather_config() {
 	if [ -n "$token" ]; then require_no_whitespace 'Amp provider token' "$token"; fi
 	require_no_whitespace 'Agent37 API key' "$api_key"
 	validate_instance_config
-	if [ "$interactive" = 1 ] && [ "$archive_cleanup_given" = 0 ] && [ -z "$cleanup_configured" ]; then
-		prompt_yes_no 'Reclaim archived sandboxes automatically? (y/n)' Y archive_cleanup || true
-		archive_cleanup_given=1
-	fi
-	if [ "$archive_cleanup" = 0 ]; then
-		[ "$cleanup_auth_given" = 0 ] || die 'cleanup must be enabled to configure its authentication'
-	elif [ "$interactive" = 1 ] || [ "$archive_cleanup_given" = 1 ] || [ "$cleanup_auth_given" = 1 ]; then
-		gather_cleanup_config "$interactive" "$saved_cleanup_mode" "$m2m_supplied"
-		return
-	fi
-	cleanup_mode=''
 }
 
 gather_instance_config() {
@@ -991,8 +899,7 @@ gather_instance_config() {
 
 write_env() {
 	local upgrading=$1 tmp=$TMP_DIR/env
-	if [ "$upgrading" = 1 ] && [ -z "$token" ] &&
-		{ [ "$cleanup_mode" != workspace ] || [ -z "$m2m_client_secret" ]; }; then
+	if [ "$upgrading" = 1 ] && [ -z "$token" ]; then
 		return 0
 	fi
 	if [ "$upgrading" = 1 ] && [ -f "$ENV_FILE" ]; then
@@ -1006,14 +913,6 @@ write_env() {
 		' "$ENV_EXAMPLE" >"$tmp"
 		grep -Fqx "AMP_ORB_PROVIDER_TOKEN=$token" "$tmp" ||
 			die "env.example has no AMP_ORB_PROVIDER_TOKEN line"
-	fi
-	if [ "$cleanup_mode" = workspace ] && [ -n "$m2m_client_secret" ]; then
-		# Escape double-quoted systemd EnvironmentFile values.
-		local quoted_secret=${m2m_client_secret//\\/\\\\}
-		quoted_secret=${quoted_secret//\"/\\\"}
-		quoted_secret=${quoted_secret//\$/\\\$}
-		quoted_secret=${quoted_secret//\`/\\\`}
-		printf 'AMP_M2M_CLIENT_SECRET="%s"\n' "$quoted_secret" >>"$tmp"
 	fi
 	install -d -m 700 "$CONFIG_DIR"
 	install -m 600 "$tmp" "$ENV_FILE"
@@ -1035,10 +934,6 @@ write_config() {
 		--argjson type_given "$type_given" \
 		--argjson resources_given "$resources_given" \
 		--argjson disk_grow "$disk_grow" \
-		--argjson archive_cleanup "$archive_cleanup" \
-		--argjson archive_cleanup_given "$archive_cleanup_given" \
-		--arg cleanup_mode "$cleanup_mode" \
-		--arg m2m_client_id "$m2m_client_id" \
 		--argjson disk_grow_given "$disk_grow_given" '
 			(.[0] // {}) as $existing
 			| ($existing + {agent37_api_key: $api_key}
@@ -1047,9 +942,6 @@ write_config() {
 			   + (if $type_given == 1 then {type: $type} else {} end)
 			   + (if $resources_given == 1 then {resources: $resources} else {} end))
 			* (if $disk_grow_given == 1 then {disk_grow: {enabled: ($disk_grow == 1)}} else {} end)
-			* (if $archive_cleanup_given == 1 then {cleanup: {enabled: ($archive_cleanup == 1)}} else {} end)
-			* (if $cleanup_mode == "workspace" then {cleanup: {mode: $cleanup_mode, m2m_client_id: $m2m_client_id}}
-			   elif $cleanup_mode == "personal" then {cleanup: {mode: $cleanup_mode}} else {} end)
 		' "$@" </dev/null >"$tmp" ||
 		die "cannot build config.json"
 	if [ "$#" = 0 ] || ! cmp -s <(jq -cS . "$CONFIG_FILE") <(jq -cS . "$tmp"); then
@@ -1074,15 +966,6 @@ install_files() {
 
 linger_enabled() {
 	[ "$(loginctl show-user "$USER_NAME" -p Linger --value 2>/dev/null || true)" = yes ]
-}
-
-# The timer is enabled only when config.json leaves disk autogrow on, so
-# --no-disk-grow does not leave a timer that runs every minute just to exit.
-disk_grow_enabled() {
-	local value
-	value=$(jq -r '.disk_grow.enabled | if . == null then true else . end' "$CONFIG_FILE" 2>/dev/null) ||
-		return 1
-	[ "$value" != false ]
 }
 
 ensure_linger() {
@@ -1117,39 +1000,52 @@ read_state_linger() {
 	fi
 }
 
-configure_cleanup_timer() {
-	local disabled
-	disabled=$(jq -r '.cleanup.enabled == false' "$CONFIG_FILE")
-	if [ "$disabled" = true ]; then
-		systemctl --user disable --now "$CLEANUP_TIMER"
-		systemctl --user stop "$CLEANUP_SERVICE"
-		log 'archived sandbox cleanup is disabled'
+legacy_cleanup_present() {
+	local path
+	for path in "${LEGACY_CLEANUP_FILES[@]}"; do
+		# The wants link can outlive the timer it points to.
+		if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+	done
+	return 1
+}
+
+remove_legacy_cleanup() {
+	local found=0
+	legacy_cleanup_present && found=1
+	systemctl --user disable --now "$LEGACY_CLEANUP_TIMER" 2>/dev/null || true
+	systemctl --user stop "$LEGACY_CLEANUP_SERVICE" 2>/dev/null || true
+	rm -f "${LEGACY_CLEANUP_FILES[@]}"
+	if [ "$found" = 1 ]; then
+		log "removed the archive cleanup timer from an earlier release; Amp's Idle Orb Cleanup replaces it"
+	fi
+}
+
+sync_timer() {
+	local timer=$1 section=$2 mode=$3
+	if jq -e --arg section "$section" '.[$section].enabled != false' "$CONFIG_FILE" >/dev/null; then
+		if [ "$mode" = enable ]; then
+			systemctl --user enable --now "$timer"
+		else
+			systemctl --user enable "$timer" 2>/dev/null || warn "could not enable $timer"
+			systemctl --user restart "$timer" 2>/dev/null || warn "could not restart $timer"
+		fi
+	elif [ "$mode" = enable ]; then
+		systemctl --user disable --now "$timer" 2>/dev/null || true
 	else
-		systemctl --user enable --now "$CLEANUP_TIMER"
+		systemctl --user disable --now "$timer" 2>/dev/null || warn "could not disable $timer"
 	fi
 }
 
 sync_units() {
 	local mode=$1
+	remove_legacy_cleanup
 	systemctl --user daemon-reload
 	if [ "$mode" = enable ]; then
 		systemctl --user enable --now "$SERVICE"
 	else
 		systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
 	fi
-	configure_cleanup_timer
-	if disk_grow_enabled; then
-		if [ "$mode" = enable ]; then
-			systemctl --user enable --now "$DISK_TIMER"
-		else
-			systemctl --user enable "$DISK_TIMER" 2>/dev/null || warn "could not enable $DISK_TIMER"
-			systemctl --user restart "$DISK_TIMER" 2>/dev/null || warn "could not restart $DISK_TIMER"
-		fi
-	elif [ "$mode" = enable ]; then
-		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || true
-	else
-		systemctl --user disable --now "$DISK_TIMER" 2>/dev/null || warn "could not disable $DISK_TIMER"
-	fi
+	sync_timer "$DISK_TIMER" disk_grow "$mode"
 	if [ "$mode" = enable ] && ! systemctl --user is-active --quiet "$SERVICE"; then
 		warn "the provider service is not active; check: systemctl --user status $SERVICE"
 	fi
@@ -1211,9 +1107,9 @@ do_uninstall() {
 	if [ -d "$CONFIG_DIR" ] ||
 		[ -e "$DATA_DIR" ] || [ -e "$RUNTIME_DIR" ] ||
 		[ -e "$TMP_STATE_DIR" ] || [ -e "$TMP_DISK_STATE_DIR" ] ||
+		legacy_cleanup_present ||
 		[ -e "$UNIT_DIR/default.target.wants/$SERVICE" ] ||
-		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ] ||
-		[ -e "$UNIT_DIR/timers.target.wants/$CLEANUP_TIMER" ]; then
+		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ]; then
 		any=1
 	fi
 	for unit in "${UNITS[@]}"; do
@@ -1243,15 +1139,16 @@ do_uninstall() {
 	linger=$(read_state_linger)
 	[ "$linger" = 1 ] || linger=0
 	if command -v systemctl >/dev/null 2>&1; then
-		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" "$CLEANUP_TIMER" 2>/dev/null || true
-		systemctl --user stop "$DISK_SERVICE" "$CLEANUP_SERVICE" 2>/dev/null || true
-		systemctl --user reset-failed "${UNITS[@]}" 2>/dev/null || true
+		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" 2>/dev/null || true
+		systemctl --user stop "$DISK_SERVICE" 2>/dev/null || true
+		systemctl --user reset-failed "${UNITS[@]}" "$LEGACY_CLEANUP_TIMER" "$LEGACY_CLEANUP_SERVICE" 2>/dev/null || true
 	else
 		warn "systemctl is not available; skipping service shutdown"
 	fi
+	remove_legacy_cleanup
 	for unit in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$unit"; done
 	rm -f "$UNIT_DIR/default.target.wants/$SERVICE" \
-		"$UNIT_DIR/timers.target.wants/$DISK_TIMER" "$UNIT_DIR/timers.target.wants/$CLEANUP_TIMER"
+		"$UNIT_DIR/timers.target.wants/$DISK_TIMER"
 	if command -v systemctl >/dev/null 2>&1; then
 		systemctl --user daemon-reload 2>/dev/null || warn "could not reload the systemd user manager"
 	fi
