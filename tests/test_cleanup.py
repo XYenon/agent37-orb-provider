@@ -49,6 +49,8 @@ class CleanupTest(unittest.TestCase):
         self.deletes = []
         self.starts = []
         self.created = []
+        self.create_keys = []
+        self.drop_create_response = False
         self.execs = []
         self.resizes = []
         self.oauth_requests = []
@@ -98,9 +100,14 @@ class CleanupTest(unittest.TestCase):
                     test.oauth_requests.append(parse_qs(body.decode()))
                     return self.reply(200, {"access_token": "workspace-token"})
                 if self.path == "/v1/instances":
+                    test.create_keys.append(self.headers.get("Idempotency-Key"))
                     test.created.append(json.loads(body))
+                    if test.drop_create_response:
+                        test.drop_create_response = False
+                        self.close_connection = True
+                        return
                     test.instance = dict(test.created[-1], id=INSTANCE, status="running")
-                    return self.reply(201, test.instance)
+                    return self.reply(200 if len(test.created) > 1 else 201, test.instance)
                 if self.path.endswith("/start"):
                     test.starts.append(self.path)
                     test.instance["status"] = "running"
@@ -168,6 +175,13 @@ class CleanupTest(unittest.TestCase):
         self.spawn()
         self.assertEqual(self.starts, [])
         self.assertEqual(self.created[0]["metadata"], {"amp_orb_id": ORB})
+
+    def test_create_reuses_key_and_body_after_lost_response(self):
+        self.instance = None
+        self.drop_create_response = True
+        self.spawn()
+        self.assertEqual(self.create_keys, [ORB, ORB])
+        self.assertEqual(self.created[0], self.created[1])
 
     def test_unarchived_or_locked_instance_is_retained(self):
         self.archived = False

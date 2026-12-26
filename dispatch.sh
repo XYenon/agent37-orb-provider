@@ -327,10 +327,7 @@ create_instance() {
 			+ (if $resources != null then {resources: $resources} else {} end)
 		') || die "failed to build create request"
 	log "creating instance from template $template${ORB_TYPE:+ (orb type $ORB_TYPE)}"
-	# No retry: create takes no idempotency key, so a retry after a response is lost
-	# would make a second instance. A failed job goes back to Amp, and the next
-	# dispatch finds the instance through metadata.amp_orb_id.
-	retry_request POST "/v1/instances" "$body" 1
+	retry_request POST "/v1/instances" "$body"
 	id=$(jq -r '.id // empty' <<<"$HTTP_BODY")
 	[ -n "$id" ] || die "create response has no id: $HTTP_BODY"
 	INSTANCE_ID=$id

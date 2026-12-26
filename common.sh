@@ -155,8 +155,12 @@ http_request() {
 }
 
 api() {
-	local method=$1 path=$2 data=${3-}
-	http_request "$method" "$CFG_API_BASE$path" "Authorization: Bearer $CFG_API_KEY" "$data"
+	local method=$1 path=$2 data=${3-} headers="Authorization: Bearer $CFG_API_KEY"
+	if [[ $method == POST && $path == /v1/instances ]]; then
+		[[ ${ORB_ID:-} =~ ^[a-zA-Z0-9_-]{1,255}$ ]] || die 'invalid ORB_ID for Idempotency-Key'
+		headers+=$'\n'"Idempotency-Key: $ORB_ID"
+	fi
+	http_request "$method" "$CFG_API_BASE$path" "$headers" "$data"
 	debug "$method $path -> $HTTP_STATUS"
 }
 
@@ -179,7 +183,8 @@ retry_request() {
 		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
 			return 0
 		fi
-		if [ "$attempt" -ge "$attempts" ] || ! is_retryable_http; then
+		# A lost create response is safe to retry with the same idempotency key.
+		if [ "$attempt" -ge "$attempts" ] || { [[ $HTTP_STATUS:$method:$path != 000:POST:/v1/instances ]] && ! is_retryable_http; }; then
 			die "$method $path failed with $HTTP_STATUS: $HTTP_BODY"
 		fi
 		log "retrying $method $path in ${delay}s after $HTTP_STATUS"
