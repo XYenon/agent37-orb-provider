@@ -306,7 +306,7 @@ check_install_dependencies() {
 	local cmd path
 	command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
 	systemctl --user show-environment >/dev/null 2>&1 || die "systemd user manager is not available"
-	for cmd in curl jq flock tar; do
+	for cmd in curl jq flock tar sha256sum; do
 		type -P "$cmd" >/dev/null || die "$cmd is required"
 	done
 	if [ ! -x "$HOME_DIR/.local/bin/amp" ]; then

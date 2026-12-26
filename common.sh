@@ -9,6 +9,13 @@
 #
 # Requires: bash, curl, jq, flock (util-linux).
 
+# Project snapshots are saved as Agent37 workspace templates named after a hash of
+# Amp's ORB_SNAPSHOT_ID. snapshot-gc.sh deletes expired templates by these markers.
+# shellcheck disable=SC2034 # used by the scripts that source this file
+SNAPSHOT_TEMPLATE_PREFIX=amp-snap-
+# shellcheck disable=SC2034 # used by the scripts that source this file
+SNAPSHOT_DESCRIPTION_PREFIX='Amp snapshot '
+
 # Scratch space for the last response body and curl's own stderr. The scripts
 # must not install their own EXIT trap.
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/agent37-orb.XXXXXX")
@@ -46,6 +53,10 @@ require_integer() {
 	if [ "$max" -gt 0 ] && [ "$value" -gt "$max" ]; then
 		die "$name must be between $min and $max (got $value)"
 	fi
+}
+
+urlencode() {
+	jq -rn --arg value "$1" '$value | @uri'
 }
 
 shell_quote() {
@@ -116,8 +127,8 @@ bounded_lock_timeout() {
 	local now remaining limit=$(($1 * 100))
 	now=$(monotonic_cs) || return 1
 	remaining=$((lock_deadline - now))
-	(( remaining > 0 )) || return 1
-	if (( remaining < limit )); then limit=$remaining; fi
+	((remaining > 0)) || return 1
+	if ((remaining < limit)); then limit=$remaining; fi
 	printf '%d.%02d' "$((limit / 100))" "$((limit % 100))"
 }
 
@@ -260,4 +271,24 @@ open_lock() {
 # Only for operations safe to repeat after a lost response (HTTP 000).
 can_retry_request() {
 	[ "$1" -lt 3 ] && { [ "$HTTP_STATUS" = 000 ] || is_retryable_http; }
+}
+
+# Dispatch passes its deadline. The cleanup timer only has the lock wait limit.
+lock_snapshot() {
+	local deadline=${2:-} wait=$CFG_LOCK_WAIT_SECONDS remaining
+	mkdir -p "$CFG_STATE_DIR" || return 1
+	if [ -n "$deadline" ]; then
+		remaining=$((deadline - $(date +%s)))
+		((remaining > 0)) || return 1
+		if ((remaining < wait)); then wait=$remaining; fi
+	fi
+	exec {SNAPSHOT_LOCK_FD}>"$CFG_STATE_DIR/$1.lock" || return 1
+	flock -w "$wait" "$SNAPSHOT_LOCK_FD" || {
+		unlock_snapshot
+		return 1
+	}
+}
+
+unlock_snapshot() {
+	exec {SNAPSHOT_LOCK_FD}>&-
 }

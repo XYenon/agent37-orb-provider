@@ -10,8 +10,8 @@
 #   ${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
 # See config.example.json for every field and default.
 #
-# Requires: bash, curl, jq, flock (util-linux). The Agent37 client itself is
-# common.sh, installed next to this script.
+# Requires: bash, curl, jq, flock (util-linux), sha256sum (coreutils). The Agent37
+# client itself is common.sh, installed next to this script.
 
 set -euo pipefail
 
@@ -43,6 +43,7 @@ CFG_TYPE=''
 CFG_RESOURCES='null'
 CFG_ORB_TYPE_MAP='null'
 CFG_AUTO_DELETE_SECONDS=''
+CFG_SNAPSHOTS_ENABLED='true'
 CFG_MOUNT_PATH=''
 CFG_BOOTSTRAP_LOG=''
 CFG_STATE_DIR=''
@@ -64,6 +65,7 @@ DEFAULT_CONFIG='{
   "type": "default",
   "resources": {"cpu": 2, "memory": 4, "disk": 5},
   "auto_delete_seconds": null,
+  "snapshots": {"enabled": true},
   "orb_type_map": null,
   "mount_path": "/home/user/workspace",
   "bootstrap_log": "/home/user/.cache/amp/logs/bootstrap.log",
@@ -81,7 +83,7 @@ DEFAULT_CONFIG='{
   "exec_retry_max_delay": 8,
   "bootstrap_check_timeout_seconds": 120,
   "lock_wait_seconds": 60,
-  "budget_seconds": 270,
+  "budget_seconds": null,
   "debug": false
 }'
 
@@ -115,6 +117,7 @@ load_config() {
 		(.resources | tojson),
 		(.orb_type_map | tojson),
 		(.auto_delete_seconds // ""),
+		.snapshots.enabled,
 		.mount_path,
 		.bootstrap_log,
 		(.state_dir // ""),
@@ -124,11 +127,11 @@ load_config() {
 		(.exec_retry_max_delay | tostring),
 		(.bootstrap_check_timeout_seconds | tostring),
 		(.lock_wait_seconds | tostring),
-		(.budget_seconds | tostring),
+		(if .budget_seconds == null then "" else .budget_seconds end),
 		(.debug | tostring)
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
 	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE CFG_TEMPLATE CFG_REGION \
-		CFG_TYPE CFG_RESOURCES CFG_ORB_TYPE_MAP CFG_AUTO_DELETE_SECONDS \
+		CFG_TYPE CFG_RESOURCES CFG_ORB_TYPE_MAP CFG_AUTO_DELETE_SECONDS CFG_SNAPSHOTS_ENABLED \
 		CFG_MOUNT_PATH CFG_BOOTSTRAP_LOG CFG_STATE_DIR \
 		CFG_START_TIMEOUT_SECONDS CFG_API_TIMEOUT_SECONDS CFG_EXEC_RETRY_ATTEMPTS \
 		CFG_EXEC_RETRY_MAX_DELAY CFG_BOOTSTRAP_CHECK_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS \
@@ -163,18 +166,25 @@ validate_cache_dirs() {
 budget_check() { check_budget; }
 http_timeout() { request_timeout; }
 
+budget_exhausted() {
+	[ "$(date +%s)" -ge "$RUN_DEADLINE" ]
+}
+
+budget_sleep() {
+	local remaining=$((RUN_DEADLINE - $(date +%s)))
+	((remaining > 0)) || return 1
+	sleep "$((remaining < $1 ? remaining : $1))"
+}
+
 # For a dispatch a failed exec is fatal: the bootstrap has to run.
 retry_exec_or_die() {
 	retry_exec "$@" || die "exec failed in $1"
 }
 
-# The whole job must finish within one wall-clock budget, because Amp requires a
-# dispatch to complete within five minutes. Wait loops clamp their deadlines to
-# the remaining budget, retry loops stop when it is gone, and every HTTP request
-# caps its curl timeout at what is left, so a job cannot run far past it.
+# Wait loops and HTTP calls share one deadline for the whole dispatch.
 
 check_budget() {
-	if [ "$(date +%s)" -ge "$RUN_DEADLINE" ]; then
+	if budget_exhausted; then
 		die "time budget of ${CFG_BUDGET_SECONDS}s ran out during ${ORB_OPERATION:-dispatch}"
 	fi
 }
@@ -335,8 +345,22 @@ wait_deleted() {
 }
 
 create_instance() {
-	local body key='' status attempt=1
-	local boot_template=$template
+	local body key='' status code attempt=1 fallback
+	local boot_template=$template from_snapshot=0 snap_name
+	if snapshot_active; then
+		snap_name=$(snapshot_template_name "$ORB_SNAPSHOT_ID")
+		if ! lock_snapshot "$snap_name" "$RUN_DEADLINE"; then
+			log "warning: could not lock snapshot template $snap_name; creating from template $template"
+		elif ! snapshot_template_exists "$snap_name"; then
+			log "snapshot template $snap_name is not available; creating from template $template"
+			unlock_snapshot
+		else
+			# Keep the template locked until creation succeeds or falls back.
+			boot_template=$snap_name
+			from_snapshot=1
+			log "booting from snapshot template $snap_name (snapshot $ORB_SNAPSHOT_ID)"
+		fi
+	fi
 	body=$(create_body) || die "failed to build create request"
 	log "creating instance from template $boot_template${ORB_TYPE:+ (orb type $ORB_TYPE)}"
 	# Agent37 answers a repeated key with the instance the first request made, so a
@@ -357,7 +381,14 @@ create_instance() {
 			INSTANCE_JSON=$HTTP_BODY
 			break
 		fi
-		if [ -z "$key" ] || ! can_retry_request "$attempt"; then
+		code=$(error_code)
+		fallback=0
+		if [[ $from_snapshot = 1 && ($status = 400 || $status = 404) ]]; then
+			fallback=1
+		elif ! can_retry_request "$attempt"; then
+			[ "$from_snapshot" = 1 ] || die "POST /v1/instances failed with $status: $HTTP_BODY"
+			fallback=1
+		elif [ -z "$key" ]; then
 			die "POST /v1/instances failed with $status: $HTTP_BODY"
 		fi
 		# A create can fail after it made an instance, such as one whose container did
@@ -366,10 +397,22 @@ create_instance() {
 			log "create failed with $status, but instance $INSTANCE_ID now exists; using it"
 			break
 		fi
+		if [ "$fallback" = 1 ]; then
+			log "warning: snapshot template $boot_template failed ($status${code:+ $code}); creating from template $template"
+			boot_template=$template
+			from_snapshot=0
+			unlock_snapshot
+			body=$(create_body) || die "failed to build create request"
+			attempt=1
+			continue
+		fi
 		log "retrying create in ${attempt}s after $status"
 		sleep "$attempt"
 		attempt=$((attempt + 1))
 	done
+	if [ "$from_snapshot" = 1 ]; then
+		unlock_snapshot
+	fi
 }
 
 start_instance() {
@@ -474,6 +517,90 @@ EOF
 	printf ') >> %s 2>&1 || true\n' "$(shell_quote "$CFG_BOOTSTRAP_LOG")"
 }
 
+snapshot_template_exists() {
+	local name=$1 path attempt
+	path="/v1/templates/$(urlencode "$name")"
+	for attempt in 1 2 3; do
+		check_budget
+		api GET "$path"
+		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
+			# A saving revision can already boot. Never boot a failed revision.
+			jq -e '.status != "failed"' <<<"$HTTP_BODY" >/dev/null
+			return
+		fi
+		if [ "$HTTP_STATUS" = 404 ]; then
+			return 1
+		fi
+		if ! can_retry_request "$attempt"; then
+			log "warning: could not look up snapshot template $name ($HTTP_STATUS: $HTTP_BODY); creating from template $template"
+			return 1
+		fi
+		if ! budget_sleep "$attempt"; then
+			log "warning: time budget exhausted while looking up snapshot template $name"
+			return 1
+		fi
+	done
+}
+
+# Amp's ORB_SNAPSHOT_ID is opaque, and an Agent37 template name must be lowercase
+# letters, digits, and hyphens starting with a letter, so derive the name from a hash.
+snapshot_template_name() {
+	local digest
+	digest=$(printf '%s' "$1" | sha256sum | cut -c1-24)
+	printf '%s%s' "$SNAPSHOT_TEMPLATE_PREFIX" "$digest"
+}
+
+snapshot_active() {
+	[ "$CFG_SNAPSHOTS_ENABLED" = true ] && [ -n "$ORB_SNAPSHOT_ID" ]
+}
+
+# Save the instance disk under Amp's ORB_SNAPSHOT_ID. A snapshot is an optimization,
+# so a failure is logged as a warning and never fails the pause.
+save_snapshot() {
+	local id=$1 name snap_body attempt code
+	name=$(snapshot_template_name "$ORB_SNAPSHOT_ID") || {
+		log "warning: could not derive a snapshot template name; skipping snapshot $ORB_SNAPSHOT_ID"
+		return 0
+	}
+	if budget_exhausted; then
+		log "warning: skipping snapshot $ORB_SNAPSHOT_ID: time budget exhausted"
+		return 0
+	fi
+	# A same-name save publishes a revision without deleting the previous one.
+	snap_body=$(jq -cn --arg name "$name" --arg description "$SNAPSHOT_DESCRIPTION_PREFIX$ORB_SNAPSHOT_ID" \
+		'{name: $name, description: $description, mode: "filesystem"}') || {
+			log "warning: could not build snapshot request; skipping snapshot $ORB_SNAPSHOT_ID"
+			return 0
+		}
+	if ! lock_snapshot "$name" "$RUN_DEADLINE"; then
+		log "warning: could not lock snapshot template $name; skipping snapshot $ORB_SNAPSHOT_ID"
+		return 0
+	fi
+	for attempt in 1 2 3; do
+		if budget_exhausted; then
+			log "warning: could not finish snapshot $ORB_SNAPSHOT_ID: time budget exhausted"
+			break
+		fi
+		api POST "/v1/instances/$id/snapshot" "$snap_body"
+		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
+			log "snapshot $ORB_SNAPSHOT_ID accepted as template $name"
+			break
+		fi
+		code=$(error_code)
+		# A lost response may already have created a billable revision.
+		if [ "$attempt" -ge 3 ] || ! is_retryable_http; then
+			log "warning: could not save snapshot $ORB_SNAPSHOT_ID ($HTTP_STATUS${code:+ $code}): $HTTP_BODY"
+			break
+		fi
+		log "retrying snapshot save in ${attempt}s after $HTTP_STATUS${code:+ $code}"
+		if ! budget_sleep "$attempt"; then
+			log "warning: could not finish snapshot $ORB_SNAPSHOT_ID: time budget exhausted"
+			break
+		fi
+	done
+	unlock_snapshot
+}
+
 # Builds the POST /v1/instances body for the template create_instance selected.
 create_body() {
 	jq -n \
@@ -483,6 +610,7 @@ create_body() {
 		--arg region "$region" \
 		--arg type "$type" \
 		--argjson resources "${resources:-null}" \
+		--argjson from_snapshot "$from_snapshot" \
 		--argjson auto_delete_seconds "${CFG_AUTO_DELETE_SECONDS:-null}" \
 		--arg orb_id "$ORB_ID" '
 			{
@@ -496,9 +624,15 @@ create_body() {
 				auto_sleep: false,
 				auto_wake: false
 			}
-				+ ({region: $region, type: $type, resources: $resources}
-				  | with_entries(select(.value != null and .value != ""))
-				)
+			+ (if $from_snapshot == 1 then
+					# A snapshot keeps the type, region, and disk size of its
+					# source instance; naming a different type or region, or a smaller disk, fails.
+					(($resources // {}) | del(.disk)
+						| if length > 0 then {resources: .} else {} end)
+				else
+					{region: $region, type: $type, resources: $resources}
+					| with_entries(select(.value != null and .value != ""))
+				end)
 			+ (if $auto_delete_seconds != null then {auto_delete_seconds: $auto_delete_seconds} else {} end)
 		'
 }
@@ -591,8 +725,8 @@ do_spawn() {
 	if [ -n "$ORB_IMAGE" ]; then
 		log "ignoring ORB_IMAGE=$ORB_IMAGE; the Agent37 template decides the image"
 	fi
-	if [ -n "$ORB_SNAPSHOT_ID" ]; then
-		log "ignoring ORB_SNAPSHOT_ID=$ORB_SNAPSHOT_ID; project snapshots are not implemented"
+	if [ -n "$ORB_SNAPSHOT_ID" ] && [ "$CFG_SNAPSHOTS_ENABLED" = false ]; then
+		log "project snapshots are disabled; ignoring ORB_SNAPSHOT_ID=$ORB_SNAPSHOT_ID"
 	fi
 	if find_instance; then
 		status=$(jq -r '.status // "unknown"' <<<"$INSTANCE_JSON")
@@ -600,9 +734,13 @@ do_spawn() {
 		instance_mount=$(jq -r '.mount_path // ""' <<<"$INSTANCE_JSON")
 		instance_region=$(jq -r '.region // ""' <<<"$INSTANCE_JSON")
 		log "found instance $INSTANCE_ID ($status, template $instance_template)"
-		if [ "$instance_template" != "unknown" ] && [ "${instance_template%@*}" != "${template%@*}" ]; then
-			log "warning: instance template $instance_template differs from selected template $template; keeping the existing instance"
+		if snapshot_active; then
+			debug "using existing instance $INSTANCE_ID instead of snapshot $ORB_SNAPSHOT_ID"
 		fi
+		case "${instance_template%@*}" in
+		"$SNAPSHOT_TEMPLATE_PREFIX"* | "${template%@*}" | unknown) ;;
+		*) log "warning: instance template $instance_template differs from selected template $template; keeping the existing instance" ;;
+		esac
 		if [ -n "$instance_mount" ] && [ "$instance_mount" != "$CFG_MOUNT_PATH" ]; then
 			log "warning: instance mount_path $instance_mount differs from config mount_path $CFG_MOUNT_PATH; keeping the existing instance"
 		fi
@@ -665,8 +803,8 @@ do_pause() {
 		log "no instance found; nothing to pause"
 		return 0
 	fi
-	if [ -n "$ORB_SNAPSHOT_ID" ]; then
-		log "ignoring ORB_SNAPSHOT_ID=$ORB_SNAPSHOT_ID; project snapshots are not implemented"
+	if [ -n "$ORB_SNAPSHOT_ID" ] && [ "$CFG_SNAPSHOTS_ENABLED" = false ]; then
+		log "project snapshots are disabled; ignoring ORB_SNAPSHOT_ID=$ORB_SNAPSHOT_ID"
 	fi
 	# Stop answers 400 while a transition owns the instance, so wait it out
 	# instead of failing; pause is idempotent, so a retry is fine too.
@@ -687,8 +825,20 @@ do_pause() {
 	rc=0
 	stop_instance "$INSTANCE_ID" || rc=$?
 	case "$rc" in
-	0) ;;
-	2) log "instance $INSTANCE_ID is parked in cold storage; leaving it parked" ;;
+	0)
+		snapshot_active || return 0
+		if (wait_stopped "$INSTANCE_ID"); then
+			save_snapshot "$INSTANCE_ID"
+		else
+			log "warning: instance $INSTANCE_ID did not reach stopped; skipping snapshot $ORB_SNAPSHOT_ID"
+		fi
+		;;
+	2)
+		log "instance $INSTANCE_ID is parked in cold storage; leaving it parked"
+		if snapshot_active; then
+			log "skipping snapshot $ORB_SNAPSHOT_ID: the instance is parked in cold storage"
+		fi
+		;;
 	*) die "failed to stop instance $INSTANCE_ID" ;;
 	esac
 }
@@ -707,6 +857,13 @@ validate() {
 	command -v flock >/dev/null 2>&1 || die "flock is required"
 	load_config
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
+	case "$CFG_SNAPSHOTS_ENABLED" in
+	true | false) ;;
+	*) die 'snapshots.enabled must be true or false' ;;
+	esac
+	if [ "$CFG_SNAPSHOTS_ENABLED" = true ]; then
+		command -v sha256sum >/dev/null 2>&1 || die 'sha256sum is required when snapshots are enabled'
+	fi
 	[ -n "$ORB_ID" ] || die "ORB_ID is not set"
 	validate_cache_dirs
 	case "$ORB_OPERATION" in
@@ -716,6 +873,11 @@ validate() {
 	if [ "$ORB_OPERATION" = "spawn" ]; then
 		[ -n "$ORB_TOKEN" ] || die "ORB_TOKEN is not set for spawn"
 	fi
+	local limit=300
+	if [ "$ORB_OPERATION" = pause ] && snapshot_active; then
+		limit=600
+	fi
+	CFG_BUDGET_SECONDS=${CFG_BUDGET_SECONDS:-$((limit - 30))}
 	require_integer 'budget_seconds' "$CFG_BUDGET_SECONDS" 1 0
 	require_integer 'start_timeout_seconds' "$CFG_START_TIMEOUT_SECONDS" 1 0
 	require_integer 'api_timeout_seconds' "$CFG_API_TIMEOUT_SECONDS" 1 600
@@ -726,8 +888,8 @@ validate() {
 	if [ -n "$CFG_AUTO_DELETE_SECONDS" ]; then
 		require_integer 'auto_delete_seconds' "$CFG_AUTO_DELETE_SECONDS" 3600 31536000
 	fi
-	if [ "$CFG_BUDGET_SECONDS" -gt 300 ]; then
-		log "warning: budget_seconds=$CFG_BUDGET_SECONDS is above the five minutes Amp allows one job"
+	if [ "$CFG_BUDGET_SECONDS" -gt "$limit" ]; then
+		log "warning: budget_seconds=$CFG_BUDGET_SECONDS exceeds Amp's ${limit}s limit for this job"
 	fi
 	RUN_DEADLINE=$(($(date +%s) + CFG_BUDGET_SECONDS))
 }
