@@ -3,7 +3,7 @@
 The Agent37 Orb Provider is configured via two files residing in `$XDG_CONFIG_HOME/agent37-orb-provider/` (defaults to `~/.config/agent37-orb-provider/`):
 
 1. **`config.json`**: Primary JSON configuration containing Agent37 credentials, defaults, timeouts, custom orb types, and disk autogrow policies.
-2. **`env`** contains `AMP_ORB_PROVIDER_TOKEN` and, for workspace cleanup, `AMP_M2M_CLIENT_SECRET`. The systemd services load it as an `EnvironmentFile`.
+2. **`env`** contains `AMP_ORB_PROVIDER_TOKEN`. The systemd service loads it as an `EnvironmentFile`.
 
 > [!IMPORTANT]
 > Both `config.json` and `env` contain sensitive secrets. Ensure permissions remain set to `0600` (`chmod 600 config.json env`).
@@ -37,15 +37,17 @@ The Agent37 Orb Provider is configured via two files residing in `$XDG_CONFIG_HO
     "arch-m":    {"template": "amp-orb-arch", "type": "default",     "cpu": 4, "memory": 8,  "disk": 5}
   },
   "mount_path": "/home/user/workspace",
-  "budget_seconds": 270,
+  "budget_seconds": null,
   "debug": false,
+  "snapshots": {"enabled": true},
   "disk_grow": {
     "enabled": true,
     "step_gb": 5,
     "threshold_percent": 90,
     "min_free_gb": 1,
     "dry_run": false
-  }
+  },
+  "snapshot_gc": {"enabled": true, "max_age_hours": 72}
 }
 ```
 
@@ -72,21 +74,22 @@ These defaults apply whenever a job does not specify an `ORB_TYPE` or when the g
 | `template` | `string` | `amp-orb` | Choose `amp-orb` or `amp-orb-arch`. The same restriction applies to `orb_type_map` entries. |
 | `region` | `string` | `us` | Region for new instances (`us`, `eu`, `ap-south`). |
 | `type` | `string` | `default` | Virtualization backend: `default` (lightweight container), `performance`, or `vm` (microVM). |
-| `resources` | `object` | `{"cpu":2,"memory":4,"disk":2}` | Default resource allocation for unmapped jobs. |
+| `resources` | `object` | `{"cpu":2,"memory":4,"disk":5}` | Default resource allocation for unmapped jobs. |
+| `auto_delete_seconds` | `integer` or `null` | `null` | When set (3600 to 31536000), Agent37 itself deletes a new instance once it has stayed `stopped` or `sleeping` for this long, even while the provider is offline. Amp does not save the thread's Git changes first. |
 | `mount_path` | `string` | `/home/user/workspace` | Mount point for the persistent storage volume. Relocated caches live under `<mount_path>/.orb-cache`. *Never mount on `/home/user` directly.* |
-| `bootstrap_log` | `string` | `/home/user/.amp-bootstrap.log` | Destination path for the bootstrap agent logs inside the container. |
+| `bootstrap_log` | `string` | `/home/user/.cache/amp/logs/bootstrap.log` | File that receives the bootstrap's standard output and error inside the container. Its directory is created before the bootstrap starts. Cache setup also writes here. A failed process check prints this file and the `cli.log` beside it, which is where the bootstrap's logger writes. |
 
 ### 3. Timeouts, Retries & Execution Budget
 
 | JSON Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `budget_seconds` | `integer` | `270` | Total wall-clock budget for one dispatch job. (Amp times out at 300s). All HTTP timeouts and wait loops are dynamically clamped to this remainder. |
+| `budget_seconds` | `integer` or `null` | `null` | Use 570 seconds for pauses that save snapshots and 270 seconds for other jobs. An explicit value applies to every job. |
 | `api_timeout_seconds` | `integer` | `120` | Maximum timeout for individual HTTP requests to Agent37 API. |
 | `start_timeout_seconds` | `integer` | `180` | Maximum seconds to poll until an instance transitions into `running`. |
 | `exec_retry_attempts` | `integer` | `10` | Maximum retries for exec requests encountering transient errors (`409 try_again`, `5xx`). |
 | `exec_retry_max_delay` | `integer` | `8` | Maximum backoff delay (in seconds) between exec retries. |
 | `bootstrap_check_timeout_seconds` | `integer` | `120` | Maximum time for the background Exec PID to finish cache setup and run `amp orb bootstrap`. |
-| `lock_wait_seconds` | `integer` | `60` | Time dispatch waits for an Orb lock. Cleanup and disk grow cap their locked requests and retry waits at half this value. |
+| `lock_wait_seconds` | `integer` | `60` | Maximum wait for an orb or snapshot lock. Dispatch also limits snapshot waits to the remaining job budget. Disk growth uses half this value for requests and retries under the lock. |
 | `state_dir` | `string` | `null` | Directory for file locks. Automatically discovers `RUNTIME_DIRECTORY` or `$XDG_RUNTIME_DIR`. |
 | `debug` | `boolean` | `false` | When `true`, logs every HTTP method, path, and status code. (Never logs authorization tokens or payloads). |
 
@@ -102,32 +105,31 @@ The provider includes an automated disk resize subsystem executed periodically b
 | `disk_grow.min_free_gb` | `integer` | `1` | Free storage threshold in GB; expands if available space drops below this. |
 | `disk_grow.dry_run` | `boolean` | `false` | When `true`, logs expansion decisions without calling the resize endpoint. |
 
-### 5. Archived Sandbox Cleanup (`cleanup`)
+## Project Snapshots (`snapshots` and `snapshot_gc`)
 
-Use one Amp orb provider per Agent37 workspace. The hourly timer finds instances by `metadata.amp_orb_id`, including instances created before cleanup was installed. An instance is eligible when it is stopped or sleeping, its Amp thread is archived, and the thread's `updatedAt` is at least `retention_days` days old. The first scan can delete an instance that already meets these conditions. The service starts with the oldest eligible thread and checks all conditions again before deleting each instance and its disk. The Amp thread remains available. A later message starts a fresh orb, and files that existed only on the deleted disk are lost.
+When Amp sends `pause` with `ORB_SNAPSHOT_ID`, the provider stops the instance and saves its filesystem as a private Agent37 workspace template. A later `spawn` with that ID can use the template for a new instance. The provider falls back to the base template if the snapshot is unavailable or Agent37 rejects it. Existing instances keep their own disks.
 
-| JSON Key | Default | Description |
-| --- | --- | --- |
-| `cleanup.enabled` | `true` | Set to `false` to disable cleanup. The installer disables the timer and stops any running scan. |
-| `cleanup.mode` | `personal` | Use the saved Amp CLI login in `personal` mode or set `workspace` to use M2M. The interactive installer asks for this mode when cleanup is enabled and no mode is saved. |
-| `cleanup.retention_days` | `7` | Minimum number of days since the archived thread's last update. |
-| `cleanup.dry_run` | `false` | Set to `true` to log eligible instances without deleting them. |
-| `cleanup.m2m_client_id` | `null` | Workspace M2M OAuth client ID. |
-| `cleanup.amp_base` | `https://ampcode.com` | Amp server origin. Use the workspace's required custom domain if applicable. |
-| `cleanup.m2m_token_url` | `https://auth.ampcode.com/oauth2/token` | OAuth client credentials endpoint. |
+[Amp](https://ampcode.com/docs/orbs/customizing) skips `.agents/setup` for a matching shared snapshot. It can restore a stale snapshot and run setup again. Shared snapshots expire at most 72 hours after the original base image build. Refreshing a snapshot does not reset that clock. Per-member snapshots last up to 24 hours and rerun setup.
 
-For a workspace provider, create an Amp M2M application in the same workspace with the `amp.api:threads.meta:read` scope. Set `cleanup.mode` to `workspace`, put the client ID in `cleanup.m2m_client_id`, and put `AMP_M2M_CLIENT_SECRET` in `env`. The scan requires both credentials.
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `snapshots.enabled` | `boolean` | `true` | Save and restore project snapshots. When `false`, `ORB_SNAPSHOT_ID` is ignored and every new thread starts from the base template. |
+| `snapshot_gc.enabled` | `boolean` | `true` | Run the hourly snapshot cleanup timer. When `false`, the timer exits without calling Agent37. |
+| `snapshot_gc.max_age_hours` | `integer` | `72` | Keep templates for 1 to 8760 hours after the last update. If the update time is missing, use the creation time. |
 
-For a personal provider, set `cleanup.mode` to `personal` and use the provider owner's Amp CLI account. The interactive installer checks the saved login and runs `amp login` if needed. For a manual setup, run `amp login` as the system user that runs the provider.
+Each save under the same ID adds a revision. [Agent37](https://www.agent37.com/docs/agents-api/instances/snapshot.md) bills every revision until the whole template is deleted. The provider measures retention from the last template update, so charges can continue after Amp stops using a snapshot.
 
-To disable cleanup manually, set `cleanup.enabled` to `false`, disable the timer, and stop the service.
+The hourly cleanup job locks each candidate and checks its age again. It only deletes workspace templates with names starting with `amp-snap-` and descriptions starting with `Amp snapshot `. Deletion leaves existing instances intact.
 
-```bash
-systemctl --user disable --now agent37-orb-provider-cleanup.timer
-systemctl --user stop agent37-orb-provider-cleanup.service
-```
+## Reclaiming Idle Orbs
 
-Review runs with `journalctl --user -u agent37-orb-provider-cleanup.service`. If a DELETE times out, the service logs an unknown outcome and checks eligibility again on the next scan. A spawn that sees the instance as `deleting` waits for it to disappear before creating a fresh orb. If the instance still appears stopped, a spawn may start it while the earlier DELETE is pending. The public API does not document a state precondition or how it orders those requests. [Agent37 DELETE reference](https://www.agent37.com/docs/agents-api/instances/delete)
+Agent37 keeps billing for a paused orb's disk, even after you archive the thread.
+
+Enable **Idle Orb Cleanup** in Amp's provider settings and choose 3 to 30 days of inactivity. Amp warns thread members and saves Git changes for the next orb before sending a `delete` job. Other files are lost.
+
+If the provider goes offline, `auto_delete_seconds` lets Agent37 delete stopped or sleeping instances after the configured interval. Agent37 does not save Git changes first.
+
+Deleting an orb leaves its project snapshot template in place until the hourly cleanup job removes it.
 
 ### 6. Cache Relocation (`cache_dirs`)
 
@@ -192,7 +194,7 @@ Default value:
 
 Large caches can delay the first boot. Allow enough free space on `mount_path` for missing files and directory entries. If a copy fails, the script keeps the original directory and retries on the next boot or spawn. Keep `disk_grow` enabled or size the mounted disk for the relocated data.
 
-The script skips mount points and uses passwordless `sudo` for absolute paths whose parent directory is not writable. Check `/home/user/.amp-bootstrap.log` for migration errors during spawn.
+The script skips mount points and uses passwordless `sudo` for absolute paths whose parent directory is not writable. Check `/home/user/.cache/amp/logs/bootstrap.log` for migration errors during spawn.
 
 ---
 
@@ -250,17 +252,16 @@ Amp lets users assign specific "Orb Types" to threads or repositories. You confi
 
 ### How Autogrow Operates
 1. `agent37-orb-provider-disk-grow.timer` runs `disk-grow.sh` every minute.
-2. It fetches all instances tagged with `metadata.amp_orb_id` matching your configured templates.
-3. It runs `df -P -k` on the `mount_path` reported by each running instance. It skips instances that report no usable path.
+2. It fetches all instances tagged with `metadata.amp_orb_id`, including instances created from project snapshot templates.
+3. For running instances below the size limit, it checks the latest Agent37 disk sample. If the sample is invalid, older than 120 seconds or for a different disk size, it runs `df -P -k` on the instance's `mount_path`. It skips this fallback if the path is missing or unsafe.
 4. If `used% >= threshold_percent` (default 90%) OR `free_space < min_free_gb` (default 1GB):
    - Computes new disk: `min(current_disk + step_gb, max_disk_for_shape)`.
    - Calls `POST /v1/instances/{id}/resize`.
-5. If the current host cannot accommodate the expansion, Agent37 performs a live instance migration (`202 Accepted`) while preserving disk contents.
+5. If Agent37 returns `202 Accepted`, the provider releases the orb lock and polls until `resources.disk` reaches the requested size. The instance can already report `running` while the resize is pending.
 
 Relocated cache directories live under `mount_path`, so their growth triggers autogrow together with repositories and other workspace files.
 
-> [!CAUTION]
-> **Container Re-creation**: Resizing increases the persistent disk without data loss, but **re-creates the container**, which resets ephemeral in-memory state. Agent37 keeps the whole disk across resize, including the operating-system layer and `/home/user/workspace`; only an instance `update` resets the operating-system layer outside `mount_path`.
+Disk expansion usually keeps the instance running. Agent37 may move the instance to another host if the current host lacks capacity. Both the OS layer and the workspace survive the move.
 
 ---
 

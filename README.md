@@ -23,6 +23,7 @@ flowchart LR
         AmpCLI["amp orb provider"]
         Dispatch["dispatch.sh\n(Job Handler)"]
         DiskTimer["disk-grow.timer\n(disk-grow.sh)"]
+        SnapGC["snapshot-gc.timer\n(snapshot-gc.sh)"]
         Config["~/.config/agent37-orb-provider/\nconfig.json & env"]
     end
 
@@ -38,7 +39,9 @@ flowchart LR
     Dispatch -- "Create / Start / Stop / Delete" --> A37API
     Dispatch -- "Run 'amp orb bootstrap'" --> A37Exec
     A37Exec --> OrbInstance
-    DiskTimer -- "df -k & POST /resize" --> A37Exec & A37API
+    DiskTimer -- "GET /metrics & POST /resize" --> A37API
+    DiskTimer -- "df fallback" --> A37Exec
+    SnapGC -- "DELETE expired templates" --> A37API
     OrbInstance -- "Connects back (wss / tunnel)" --> AmpCloud
 ```
 
@@ -46,19 +49,20 @@ flowchart LR
 
 | Amp Job | Agent37 Action | Lifecycle & Cost Behavior |
 | :--- | :--- | :--- |
-| **`spawn`** | Finds instance by `metadata.amp_orb_id`, creates or starts it, waits for `running`, then starts `amp orb bootstrap` inside it. | Computes and bills memory while running. Automatically handles dormant/sleeping instances. |
-| **`pause`** | Issues `POST /v1/instances/{id}/stop`. | **Releases compute/memory billing immediately**; persistent disk remains preserved for the next session. |
-| **`delete`** | Issues `DELETE /v1/instances/{id}`. | Destroys instance and releases all storage. (HTTP 404 is treated as already deleted). |
+| **`spawn`** | Reuses the orb's instance or creates one from a snapshot or the base template. Runs `amp orb bootstrap` once the instance is running. | Agent37 bills compute and memory while the instance runs. |
+| **`pause`** | Stops the instance and saves a filesystem snapshot when Amp requests one and snapshots are enabled. | Compute and memory charges stop. Disk and snapshot charges continue. |
+| **`delete`** | Deletes the instance and treats HTTP 404 as success. | Disk charges stop. The cleanup timer removes expired snapshot templates separately. |
 
 ---
 
 ## Key Features
 
-- **Zero Heavy Runtimes**: Pure Bash, `curl`, `jq`, `tar`, and `flock`. Communicates directly with the Agent37 Sandbox REST API without requiring external SDKs or heavy daemon dependencies.
+- **Dependencies**: Bash scripts call the Agent37 API directly using `curl`, `jq`, `tar`, `sha256sum` and `flock`.
 - **Pre-Configured Sizing Matrix**: Out-of-the-box support for 16 orb shapes (Official Debian-based or Arch Linux × Container or Full VM × S / M / L / XL).
-- **Automated Disk Growth**: Background systemd timer polls disk utilization on active orbs via `df` and calls Agent37's resize API before disks run out of space.
+- **Automated Disk Growth**: The timer checks Agent37 disk metrics and falls back to `df` when it lacks a recent sample.
 - **Derived Orb Images with Boot Hooks**: The installer uses Agent37 cloud builds for both `amp-orb` and `amp-orb-arch`. Both images include cache relocation and `~/.agent37/hooks` (`post-image-update.sh` and `post-restart.sh`). On boot and spawn, the cache script links tool caches, `/tmp`, and `/nix` to the mounted disk so they count toward disk autogrow and stay off Agent37's 10 GB OS layer.
-- **Fail-Safe Resilience**: Unified wall-clock execution budget (270s) prevents runaway jobs. Automatically retries transient HTTP 409 (`try_again`), 429 rate limits, and safely wakes cold-storage instances.
+- **Project Snapshots**: New threads can skip `.agents/setup` when Amp finds a matching shared snapshot.
+- **Dispatch Timeouts**: The provider allows 570 seconds for pauses that save snapshots and 270 seconds for other jobs by default.
 - **Turnkey Deployment**: Single-command interactive installer, automated template building and verification, and full systemd user units with `loginctl linger` persistence across reboots.
 
 ---
@@ -120,6 +124,12 @@ Find the documentation tailored to your needs:
 
 > [!IMPORTANT]
 > **Single Provider Instance**: Run **exactly one** `amp orb provider` daemon per provider token. Running multiple daemons concurrently with the same token causes race conditions and split job handling.
+
+> [!NOTE]
+> Archiving a thread leaves its orb and disk intact. Enable [Idle Orb Cleanup](docs/configuration.md#reclaiming-idle-orbs) in Amp's provider settings to delete orbs after a period of inactivity.
+
+> [!NOTE]
+> Agent37 bills each snapshot revision until the provider deletes the template. The hourly cleanup timer removes templates whose last update was more than 72 hours ago. See [snapshot settings](docs/configuration.md#project-snapshots-snapshots-and-snapshot_gc) to change retention or disable snapshots.
 
 > [!NOTE]
 > **Data Residency**: Agent37 is a third-party cloud infrastructure provider. All repository clones, container runtimes, and persistent disk volumes reside within Agent37 data centers, not on the provider host.
