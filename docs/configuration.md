@@ -172,7 +172,7 @@ Amp lets users assign specific "Orb Types" to threads or repositories. You confi
   - Disk maximum caps: `s`: 12 GB, `m`: 20 GB, `l`: 40 GB, `xl`: 80 GB.
 - **MicroVM (`"type": "vm"`)**:
   - Full Linux kernel isolation, `/dev/shm` capacity, Docker-in-Docker support, and headless browser automation (Playwright/Puppeteer).
-  - Maximum disk cap: 100 GB.
+  - VM and Performance instances allow 60 GB on the 2 vCPU, 4 GB RAM shape and 100 GB on larger shapes.
   - Required if running in European (`eu`) or Asia Pacific (`ap-south`) regions.
 
 > [!WARNING]
@@ -186,14 +186,14 @@ Amp lets users assign specific "Orb Types" to threads or repositories. You confi
 ### How Autogrow Operates
 1. `agent37-orb-provider-disk-grow.timer` runs `disk-grow.sh` every minute.
 2. It fetches all instances tagged with `metadata.amp_orb_id` matching your configured templates.
-3. For each active (`running`) instance, it issues a non-blocking `df -P -k` on `mount_path`.
+3. It runs `df -P -k` on the `mount_path` reported by each running instance. It skips instances that report no usable path.
 4. If `used% >= threshold_percent` (default 90%) OR `free_space < min_free_gb` (default 1GB):
    - Computes new disk: `min(current_disk + step_gb, max_disk_for_shape)`.
    - Calls `POST /v1/instances/{id}/resize`.
 5. If the current host cannot accommodate the expansion, Agent37 performs a live instance migration (`202 Accepted`) while preserving disk contents.
 
 > [!CAUTION]
-> **Container Re-creation**: Resizing increases the persistent disk in place without data loss, but **re-creates the container**, which resets ephemeral in-memory state. Persistent files under `/home/user/workspace` remain intact.
+> **Container Re-creation**: Resizing increases the persistent disk without data loss, but **re-creates the container**, which resets ephemeral in-memory state. Agent37 keeps the whole disk across resize, including the operating-system layer and `/home/user/workspace`; only an instance `update` resets the operating-system layer outside `mount_path`.
 
 ---
 

@@ -31,7 +31,7 @@ class CleanupTest(unittest.TestCase):
         self.env.pop("RUNTIME_DIRECTORY", None)
         self.env.pop("STATE_DIRECTORY", None)
         self.env["AMP_M2M_CLIENT_SECRET"] = "fake & secret"
-        self.instance = {"id": INSTANCE, "status": "stopped", "metadata": {
+        self.instance = {"id": INSTANCE, "status": "stopped", "mount_path": "/home/user/workspace", "metadata": {
             "amp_orb_id": ORB,
         }}
         self.list_status = None
@@ -276,6 +276,17 @@ class CleanupTest(unittest.TestCase):
         self.instance["status"] = "running"
         self.run_script("disk-grow.sh")
         self.assertEqual(self.resizes, [{"disk": 7}])
+
+    def test_disk_grow_uses_instance_mount_and_shape_limit(self):
+        self.instance.update(status="running", template="amp-orb", mount_path="/data volume")
+        for kind, memory, expected in [("vm", 4, 60), ("performance", 4, 60), ("vm", 8, 63)]:
+            self.instance.update(type=kind, resources={"cpu": 2, "memory": memory, "disk": 58})
+            self.run_script("disk-grow.sh")
+            self.assertIn("df -P -k '/data volume'", self.execs[-1])
+            self.assertEqual(self.resizes[-1], {"disk": expected})
+        del self.instance["mount_path"]
+        self.run_script("disk-grow.sh")
+        self.assertEqual(len(self.execs), 3)
 
     def test_slow_disk_exec_releases_orb_lock_without_resizing(self):
         config = json.loads(self.config.read_text())

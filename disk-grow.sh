@@ -2,7 +2,7 @@
 # Grow Agent37 orb disks when their persistent workspace is nearly full.
 #
 # Run by agent37-orb-provider-disk-grow.service/timer. It lists the provider's
-# Agent37 instances, execs `df -P -k` on the configured mount path, and calls
+# Agent37 instances, execs `df -P -k` on each instance's mount path, and calls
 # the resize API with min(current + step, shape max) when the threshold is
 # reached.
 #
@@ -33,7 +33,6 @@ CFG_API_BASE=''
 CFG_EXEC_BASE=''
 CFG_TEMPLATE=''
 CFG_ORB_TYPE_MAP='null'
-CFG_MOUNT_PATH=''
 CFG_STATE_DIR=''
 CFG_EXEC_RETRY_ATTEMPTS=''
 CFG_EXEC_RETRY_MAX_DELAY=''
@@ -51,7 +50,6 @@ DEFAULT_CONFIG='{
   "exec_base": "https://sandbox.agent37.app",
   "template": "amp-orb",
   "orb_type_map": null,
-  "mount_path": "/home/user/workspace",
   "state_dir": null,
   "exec_retry_attempts": 10,
   "exec_retry_max_delay": 8,
@@ -84,7 +82,6 @@ load_config() {
 		.exec_base,
 		.template,
 		(.orb_type_map | tojson),
-		.mount_path,
 		(.state_dir // ""),
 		(.exec_retry_attempts | tostring),
 		(.exec_retry_max_delay | tostring),
@@ -98,7 +95,7 @@ load_config() {
 		(.disk_grow.dry_run | tostring)
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
 	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE CFG_TEMPLATE CFG_ORB_TYPE_MAP \
-		CFG_MOUNT_PATH CFG_STATE_DIR CFG_EXEC_RETRY_ATTEMPTS CFG_EXEC_RETRY_MAX_DELAY \
+		CFG_STATE_DIR CFG_EXEC_RETRY_ATTEMPTS CFG_EXEC_RETRY_MAX_DELAY \
 		CFG_API_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS CFG_DEBUG CFG_DISK_GROW_ENABLED \
 		CFG_DISK_GROW_STEP_GB CFG_DISK_GROW_THRESHOLD_PERCENT CFG_DISK_GROW_MIN_FREE_GB \
 		CFG_DISK_GROW_DRY_RUN <<<"$values"
@@ -111,10 +108,9 @@ load_config() {
 
 shape_max() {
 	local type=$1 cpu=$2 memory=$3
-	case "$type" in
-	vm | performance)
-		printf '100\n'
-		;;
+	case "$type:$cpu:$memory" in
+	vm:2:4 | performance:2:4) printf '60\n' ;;
+	vm:* | performance:*) printf '100\n' ;;
 	*)
 		case "$cpu:$memory" in
 		2:4) printf '12\n' ;;
@@ -195,7 +191,7 @@ grow_disk() {
 
 check_instance() (
 	local id=$1 status=$2 type=$3 cpu=$4 memory=$5 disk=$6 orb=$7 max line used avail capacity used_percent min_free_kb
-	local check_name lock_deadline
+	local check_name lock_deadline mount
 	check_name="disk-grow-df-$id-$(date +%s)"
 	if [ "$status" != running ]; then
 		debug "skip $id: status $status"
@@ -224,8 +220,13 @@ check_instance() (
 		log "skip $id: instance changed before disk check"
 		return 0
 	fi
-	if ! retry_exec "$id" "df -P -k $(shell_quote "$CFG_MOUNT_PATH") | tail -n 1" "$check_name"; then
-		log "skip $id: cannot read $CFG_MOUNT_PATH usage"
+	mount=$(jq -r '.mount_path // empty' <<<"$HTTP_BODY")
+	if [[ $mount != /* || $mount == / ]]; then
+		log "skip $id: instance has no usable mount_path"
+		return 0
+	fi
+	if ! retry_exec "$id" "df -P -k $(shell_quote "$mount") | tail -n 1" "$check_name"; then
+		log "skip $id: cannot read $mount usage"
 		return 0
 	fi
 	# stdout keeps whatever trailing newlines `df` produced, and CRLF or blank lines can
@@ -267,7 +268,6 @@ main() {
 		return 0
 	fi
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
-	[ -n "$CFG_MOUNT_PATH" ] || die 'mount_path must not be empty'
 	require_integer 'disk_grow.step_gb' "$CFG_DISK_GROW_STEP_GB" 1 100
 	require_integer 'disk_grow.threshold_percent' "$CFG_DISK_GROW_THRESHOLD_PERCENT" 1 100
 	require_integer 'disk_grow.min_free_gb' "$CFG_DISK_GROW_MIN_FREE_GB" 0 1000
