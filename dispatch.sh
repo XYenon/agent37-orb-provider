@@ -53,6 +53,7 @@ CFG_BOOTSTRAP_CHECK_TIMEOUT_SECONDS=''
 CFG_LOCK_WAIT_SECONDS=''
 CFG_BUDGET_SECONDS=''
 CFG_DEBUG='false'
+CFG_CACHE_DIRS=''
 
 DEFAULT_CONFIG='{
   "api_base": "https://api.agent37.com",
@@ -64,6 +65,13 @@ DEFAULT_CONFIG='{
   "orb_type_map": null,
   "mount_path": "/home/user/workspace",
   "bootstrap_log": "/home/user/.amp-bootstrap.log",
+  "cache_dirs": [
+    ".cache", ".npm", ".bun/install/cache", ".local/share/pnpm/store", ".cargo/registry", ".cargo/git",
+    "go/pkg/mod", ".gradle/caches", ".m2/repository", ".nuget/packages", ".yarn/berry/cache", "/tmp", "/nix",
+    ".rustup", ".gradle/wrapper", ".m2/wrapper", ".local/share/NuGet/v3-cache", ".pnpm-store", ".bundle/cache",
+    ".composer/cache", ".pub-cache", ".ivy2/cache", ".sbt/boot", ".conda/pkgs",
+    "/var/cache/apt/archives", "/var/cache/pacman/pkg"
+  ],
   "state_dir": null,
   "start_timeout_seconds": 180,
   "api_timeout_seconds": 120,
@@ -126,6 +134,24 @@ load_config() {
 	if [ -z "$CFG_STATE_DIR" ]; then
 		CFG_STATE_DIR=$(default_state_dir)
 	fi
+	CFG_CACHE_DIRS=$(jq -r '
+		if (.cache_dirs | type) == "array"
+			and all(.cache_dirs[]; type == "string" and length > 0
+				and (contains("\n") | not) and (contains("\r") | not))
+		then .cache_dirs[] else error("cache_dirs must be an array of nonempty strings") end
+	' <<<"$config") || die "cache_dirs in $CONFIG_FILE must be an array of nonempty strings"
+}
+
+validate_cache_dirs() {
+	local dir
+	while IFS= read -r dir; do
+		[ -n "$dir" ] || continue
+		case "$dir" in
+		. | .. | ./* | ../* | */./* | */../* | */. | */.. | */ | *//*)
+			die "cache_dirs entries must be paths without . or .. components: $dir"
+			;;
+		esac
+	done <<<"$CFG_CACHE_DIRS"
 }
 
 # A dispatch runs inside a wall-clock budget, so the shared client's retry
@@ -310,6 +336,7 @@ create_instance() {
 		--arg template "$template" \
 		--arg name "$ORB_ID" \
 		--arg mount_path "$CFG_MOUNT_PATH" \
+		--arg cache_dirs "$CFG_CACHE_DIRS" \
 		--arg region "$region" \
 		--arg type "$type" \
 		--argjson resources "${resources:-null}" \
@@ -319,6 +346,7 @@ create_instance() {
 				name: $name,
 				metadata: {amp_orb_id: $orb_id},
 				mount_path: $mount_path,
+				env: {ORB_MOUNT_PATH: $mount_path, ORB_CACHE_DIRS: $cache_dirs},
 				auto_sleep: false
 			}
 			+ (if $region != "" then {region: $region} else {} end)
@@ -402,6 +430,40 @@ delete_instance() {
 	return 1
 }
 
+cache_command() {
+	local mount root args
+	mount=$(jq -r '.mount_path // empty' <<<"$INSTANCE_JSON")
+	if [[ $mount != /* || $mount == / ]]; then
+		log "skipping cache relocation: instance has no usable mount_path" >&2
+		return 0
+	fi
+	root=$(shell_quote "$mount/.orb-cache")
+	mount=$(shell_quote "$mount")
+	args=$(printf '%s' "$CFG_CACHE_DIRS" | jq -Rnr '[inputs] | @sh')
+	cat <<EOF
+(
+[ -d $mount ] || exit 0
+mkdir -p $root || exit 0
+list=$root/cache_dirs
+set -- $args
+EOF
+	cat <<'EOF'
+tmp=$(mktemp "$list.XXXXXXXX") || exit 0
+if [ "$#" -gt 0 ]; then
+  printf '%s\n' "$@" > "$tmp" || { rm -f "$tmp"; exit 0; }
+fi
+if cmp -s "$tmp" "$list"; then
+  rm -f "$tmp"
+else
+  mv -fT "$tmp" "$list" || exit 0
+fi
+EOF
+	if [ -n "$args" ]; then
+		printf 'sh /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh %s "$@"\n' "$mount"
+	fi
+	printf ') >> %s 2>&1 || true\n' "$(shell_quote "$CFG_BOOTSTRAP_LOG")"
+}
+
 bootstrap_command() {
 	local cmd
 	cmd="set -eu
@@ -414,6 +476,7 @@ export AMP_URL=$(shell_quote "$AMP_URL")"
 	fi
 	cmd="$cmd
 : > $(shell_quote "$CFG_BOOTSTRAP_LOG")
+$(cache_command)
 exec amp orb bootstrap </dev/null >> $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>&1"
 	printf '%s' "$cmd"
 }
@@ -425,6 +488,7 @@ state=\$(sed 's/^.*) //;s/ .*//' /proc/$pid/stat 2>/dev/null)
 case "\$state" in
   ''|Z|X) tail -n 50 $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>/dev/null; exit 1 ;;
 esac
+# While the cache script runs, this PID is still sh -c, with the token in argv.
 tr '\000' ' ' < /proc/$pid/cmdline | grep -Eq '(^|/)amp orb bootstrap $' || exit 2
 EOF
 }
@@ -603,6 +667,7 @@ validate() {
 	load_config
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
 	[ -n "$ORB_ID" ] || die "ORB_ID is not set"
+	validate_cache_dirs
 	case "$ORB_OPERATION" in
 	spawn | pause | delete) ;;
 	*) die "ORB_OPERATION must be spawn, pause, or delete (got \"$ORB_OPERATION\")" ;;

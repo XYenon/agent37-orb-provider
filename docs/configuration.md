@@ -73,7 +73,7 @@ These defaults apply whenever a job does not specify an `ORB_TYPE` or when the g
 | `region` | `string` | `us` | Region for new instances (`us`, `eu`, `ap-south`). |
 | `type` | `string` | `default` | Virtualization backend: `default` (lightweight container), `performance`, or `vm` (microVM). |
 | `resources` | `object` | `{"cpu":2,"memory":4,"disk":2}` | Default resource allocation for unmapped jobs. |
-| `mount_path` | `string` | `/home/user/workspace` | Mount point for the persistent storage volume. *Never mount on `/home/user` directly.* |
+| `mount_path` | `string` | `/home/user/workspace` | Mount point for the persistent storage volume. Relocated caches live under `<mount_path>/.orb-cache`. *Never mount on `/home/user` directly.* |
 | `bootstrap_log` | `string` | `/home/user/.amp-bootstrap.log` | Destination path for the bootstrap agent logs inside the container. |
 
 ### 3. Timeouts, Retries & Execution Budget
@@ -85,7 +85,7 @@ These defaults apply whenever a job does not specify an `ORB_TYPE` or when the g
 | `start_timeout_seconds` | `integer` | `180` | Maximum seconds to poll until an instance transitions into `running`. |
 | `exec_retry_attempts` | `integer` | `10` | Maximum retries for exec requests encountering transient errors (`409 try_again`, `5xx`). |
 | `exec_retry_max_delay` | `integer` | `8` | Maximum backoff delay (in seconds) between exec retries. |
-| `bootstrap_check_timeout_seconds` | `integer` | `120` | Maximum wait time for the `amp orb bootstrap` process to register in process table. |
+| `bootstrap_check_timeout_seconds` | `integer` | `120` | Maximum time for the background Exec PID to finish cache setup and run `amp orb bootstrap`. |
 | `lock_wait_seconds` | `integer` | `60` | Time dispatch waits for an Orb lock. Cleanup and disk grow cap their locked requests and retry waits at half this value. |
 | `state_dir` | `string` | `null` | Directory for file locks. Automatically discovers `RUNTIME_DIRECTORY` or `$XDG_RUNTIME_DIR`. |
 | `debug` | `boolean` | `false` | When `true`, logs every HTTP method, path, and status code. (Never logs authorization tokens or payloads). |
@@ -128,6 +128,71 @@ systemctl --user stop agent37-orb-provider-cleanup.service
 ```
 
 Review runs with `journalctl --user -u agent37-orb-provider-cleanup.service`. If a DELETE times out, the service logs an unknown outcome and checks eligibility again on the next scan. A spawn that sees the instance as `deleting` waits for it to disappear before creating a fresh orb. If the instance still appears stopped, a spawn may start it while the earlier DELETE is pending. The public API does not document a state precondition or how it orders those requests. [Agent37 DELETE reference](https://www.agent37.com/docs/agents-api/instances/delete)
+
+### 6. Cache Relocation (`cache_dirs`)
+
+Writes outside `mount_path` share a 10 GB OS layer. Agent37 keeps that layer across stops, starts, restarts, resizes and host moves. An instance `update` resets it. Cache relocation moves directories onto the data disk, where autogrow can expand them, and links the original paths to the mounted copies.
+
+The provider passes the initial list in `ORB_CACHE_DIRS` when it creates the instance. Each spawn saves the current list to `<mount_path>/.orb-cache/cache_dirs` and runs the migration script before starting Amp. On boot, the entrypoint prefers the saved list, even when empty. Changes take effect on the next spawn without an image rebuild. Removing a path from the list leaves existing symlinks in place.
+
+Both images enable [Nix's `allow-symlinked-store`](https://nix.dev/manual/nix/2.36/command-ref/conf-file.html#conf-allow-symlinked-store) so `/nix` can point to the data disk. Builds that resolve symlinks can record the underlying path and become less portable. Omit `/nix` before creating an instance if your builds require a physical `/nix` directory.
+
+Relative paths are resolved under `/home/user` and stored at `<mount_path>/.orb-cache/<path>`. Absolute paths are stored at `<mount_path>/.orb-cache/<path without leading slash>`, so `/tmp` maps to `.orb-cache/tmp` and `/nix` maps to `.orb-cache/nix`.
+
+On spawn, the provider uses the running instance's `mount_path`, even if the configured path has changed. If the instance reports no usable path or the directory is missing, bootstrap continues without relocating caches.
+
+For caches and `~/.agent37`, the script builds a temporary directory on the mount. It links existing mounted files into that directory and copies missing files from the original. If a file exists in both places, the mounted copy wins. The script keeps the previous directory until it creates the symlink and restores it if linking fails. It leaves existing symlinks alone, even if they point outside the mount.
+
+On first boot and after an `update`, the script replaces a real `/tmp` directory with a link to an empty directory with mode `1777` so stale sockets and locks do not linger. A lock keeps the boot and spawn runs from overlapping.
+
+The image runs `tini` as PID 1 to reap orphaned processes. After cache relocation, the entrypoint runs two hooks in the background. It runs `post-image-update.sh` for up to 900 seconds when `AGENT37_RUNTIME_IMAGE_REF` changes, then `post-restart.sh` for up to 300 seconds on every boot. The entrypoint creates missing hooks in `~/.agent37/hooks` with comments only.
+
+The entrypoint links `~/.agent37` to `<mount_path>/.agent37` so hooks survive an instance `update`. New instances store the mount path in `ORB_MOUNT_PATH`. On boot, instances without this variable use `/home/user/workspace`.
+
+The installer clears any old `entrypoint` override after a build so the image's own entrypoint runs. It records the base image digest, the build context hash (including the generated Dockerfile), and the published image digest in `$XDG_DATA_HOME/agent37-orb-provider/build-state.json`. It skips a build only when all three match. Replacing the remote image or upgrading from a state file without a published digest triggers a rebuild.
+
+Cloud builds require a workspace wallet balance and time out after 45 minutes. On failure, the installer shows the tail of the build log and checks the existing template. Installation and upgrade require usable builds of both `amp-orb` and `amp-orb-arch`, regardless of the default template.
+
+| JSON Key | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `cache_dirs` | `array<string>` | See below | Relative paths under `/home/user` or absolute paths to relocate onto `mount_path`. Set to `[]` to disable cache relocation. Paths must not contain `.` or `..` components or empty components. |
+
+Default value:
+
+```json
+"cache_dirs": [
+  ".cache",
+  ".npm",
+  ".bun/install/cache",
+  ".local/share/pnpm/store",
+  ".cargo/registry",
+  ".cargo/git",
+  "go/pkg/mod",
+  ".gradle/caches",
+  ".m2/repository",
+  ".nuget/packages",
+  ".yarn/berry/cache",
+  "/tmp",
+  "/nix",
+  ".rustup",
+  ".gradle/wrapper",
+  ".m2/wrapper",
+  ".local/share/NuGet/v3-cache",
+  ".pnpm-store",
+  ".bundle/cache",
+  ".composer/cache",
+  ".pub-cache",
+  ".ivy2/cache",
+  ".sbt/boot",
+  ".conda/pkgs",
+  "/var/cache/apt/archives",
+  "/var/cache/pacman/pkg"
+]
+```
+
+Large caches can delay the first boot. Allow enough free space on `mount_path` for missing files and directory entries. If a copy fails, the script keeps the original directory and retries on the next boot or spawn. Keep `disk_grow` enabled or size the mounted disk for the relocated data.
+
+The script skips mount points and uses passwordless `sudo` for absolute paths whose parent directory is not writable. Check `/home/user/.amp-bootstrap.log` for migration errors during spawn.
 
 ---
 
@@ -191,6 +256,8 @@ Amp lets users assign specific "Orb Types" to threads or repositories. You confi
    - Computes new disk: `min(current_disk + step_gb, max_disk_for_shape)`.
    - Calls `POST /v1/instances/{id}/resize`.
 5. If the current host cannot accommodate the expansion, Agent37 performs a live instance migration (`202 Accepted`) while preserving disk contents.
+
+Relocated cache directories live under `mount_path`, so their growth triggers autogrow together with repositories and other workspace files.
 
 > [!CAUTION]
 > **Container Re-creation**: Resizing increases the persistent disk without data loss, but **re-creates the container**, which resets ephemeral in-memory state. Agent37 keeps the whole disk across resize, including the operating-system layer and `/home/user/workspace`; only an instance `update` resets the operating-system layer outside `mount_path`.

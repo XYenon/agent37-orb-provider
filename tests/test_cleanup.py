@@ -176,13 +176,18 @@ class CleanupTest(unittest.TestCase):
         self.spawn()
         self.assertEqual(self.starts, [])
         self.assertEqual(self.created[0]["metadata"], {"amp_orb_id": ORB})
+        defaults = json.loads((ROOT / "config.example.json").read_text())["cache_dirs"]
+        self.assertEqual(self.created[0]["env"], {"ORB_MOUNT_PATH": "/home/user/workspace",
+                                              "ORB_CACHE_DIRS": "\n".join(defaults)})
 
     def test_create_reuses_key_and_body_after_lost_response(self):
         self.instance = None
         self.drop_create_response = True
+        self.update_config(cache_dirs=[])
         self.spawn()
         self.assertEqual(self.create_keys, [ORB, ORB])
         self.assertEqual(self.created[0], self.created[1])
+        self.assertEqual(self.created[0]["env"]["ORB_CACHE_DIRS"], "")
 
     def test_unarchived_or_locked_instance_is_retained(self):
         self.archived = False
@@ -333,6 +338,19 @@ class CleanupTest(unittest.TestCase):
         config.update(options)
         self.config.write_text(json.dumps(config))
 
+    def test_spawn_relocates_default_cache_dirs_through_the_mounted_disk(self):
+        self.spawn()
+        bootstrap = self.execs[0]
+        self.assertIn("mkdir -p '/home/user/workspace/.orb-cache'", bootstrap)
+        self.assertIn("sh /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh", bootstrap)
+        self.assertNotIn(".orb-cache/boot.sh", bootstrap)
+        defaults = json.loads((ROOT / "config.example.json").read_text())["cache_dirs"]
+        self.assertIn("set -- " + " ".join(f"'{path}'" for path in defaults), bootstrap)
+        self.assertNotIn("link_cache_dir()", bootstrap)
+        self.assertIn(": > '/home/user/.amp-bootstrap.log'", bootstrap)
+        self.assertIn("exec amp orb bootstrap </dev/null >> '/home/user/.amp-bootstrap.log' 2>&1",
+                      bootstrap)
+
     def test_background_check_waits_for_amp_and_rejects_zombies(self):
         self.spawn()
         proc = self.base / "proc" / str(self.pid)
@@ -352,6 +370,12 @@ class CleanupTest(unittest.TestCase):
         self.assertIn("no valid pid", result)
         self.assertEqual(len(self.execs), 1)
 
+    def test_spawn_skips_relocation_without_an_instance_mount(self):
+        del self.instance["mount_path"]
+        self.spawn()
+        self.assertNotIn(".orb-cache", self.execs[0])
+        self.assertIn("exec amp orb bootstrap", self.execs[0])
+
     def test_spawn_rejects_custom_templates(self):
         for template, mapping in [("other", {}), ("amp-orb", {"s": {"template": "other"}})]:
             self.update_config(template=template, orb_type_map=mapping)
@@ -359,6 +383,81 @@ class CleanupTest(unittest.TestCase):
                                      ORB_ID=ORB, ORB_TOKEN="test-orb-token", ORB_TYPE="s")
             self.assertIn("template must be amp-orb or amp-orb-arch", result)
             self.assertEqual(self.execs, [])
+
+    def test_spawn_command_relocates_caches_when_executed(self):
+        home = self.base / "orb-home"
+        home.mkdir()
+        mount = self.base / "orb-mount"
+        mount.mkdir()
+        log = self.base / "bootstrap.log"
+        bin_dir = self.base / "bin"
+        bin_dir.mkdir()
+        amp = bin_dir / "amp"
+        amp.write_text("#!/bin/sh\necho \"bootstrap $*\" >>\"$BOOTSTRAP_LOG\"\n")
+        amp.chmod(0o755)
+        old = home / ".cache" / "go-build" / "old"
+        old.parent.mkdir(parents=True)
+        old.write_text("stale")
+        self.instance["mount_path"] = str(mount)
+        self.update_config(mount_path=str(self.base / "different-mount"), bootstrap_log=str(log),
+                           cache_dirs=[".cache", "my cache"])
+        env = dict(self.env, PATH=f"{bin_dir}:{self.env['PATH']}",
+                   BOOTSTRAP_LOG=str(self.base / "amp.log"))
+        baked = self.base / "bootstrap-cache.sh"
+
+        def execute(command):
+            command = command.replace("export HOME=/home/user", f"export HOME={home}")
+            command = command.replace("/usr/local/lib/agent37-orb-cache/bootstrap-cache.sh", str(baked))
+            result = subprocess.run(["sh", "-c", command], env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("bootstrap orb bootstrap", (self.base / "amp.log").read_text())
+
+        self.spawn()
+        self.assertNotIn("different-mount", self.execs[0])
+        execute(self.execs[0])
+        self.assertFalse((home / ".cache").is_symlink())
+        self.assertIn("bootstrap-cache.sh", log.read_text())
+        baked.symlink_to(ROOT / "bootstrap-cache.sh")
+        execute(self.execs[0])
+        self.assertEqual(os.readlink(home / ".cache"), str(mount / ".orb-cache" / ".cache"))
+        self.assertTrue((mount / ".orb-cache" / "my cache").is_dir())
+        self.assertFalse((mount / ".orb-cache" / "bootstrap-cache.sh").exists())
+        self.assertEqual((mount / ".orb-cache" / "cache_dirs").read_text(),
+                         ".cache\nmy cache\n")
+        self.assertEqual(old.read_text(), "stale")
+        self.assertIn("cache relocated:", log.read_text())
+        self.execs.clear()
+        self.update_config(cache_dirs=["user's cache"])
+        self.spawn()
+        execute(self.execs[0])
+        self.assertTrue((home / "user's cache").is_symlink())
+        self.assertEqual((mount / ".orb-cache/cache_dirs").read_text(), "user's cache\n")
+
+    def test_spawn_cache_dirs_can_be_disabled_and_invalid_values_are_rejected(self):
+        self.update_config(cache_dirs=[])
+        self.spawn()
+        self.assertNotIn("bootstrap-cache.sh", self.execs[0])
+        self.assertIn("list='/home/user/workspace/.orb-cache'/cache_dirs", self.execs[0])
+
+        self.execs.clear()
+        for value in ("not-a-list", [""], ["ok", "line\nbreak"]):
+            with self.subTest(value=value):
+                self.update_config(cache_dirs=value)
+                self.assertIn("cache_dirs in",
+                              self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                              ORB_ID=ORB, ORB_TOKEN="test-orb-token"))
+        for value in (["../escape"], ["/"], ["/tmp/"], ["a/../b"], ["//tmp"]):
+            with self.subTest(value=value):
+                self.update_config(cache_dirs=value)
+                self.assertIn("cache_dirs entries must be paths without . or .. components",
+                              self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                              ORB_ID=ORB, ORB_TOKEN="test-orb-token"))
+        self.execs.clear()
+        self.update_config(cache_dirs=["/tmp", ".cache"])
+        self.spawn()
+        self.assertIn("set -- '/tmp' '.cache'", self.execs[0])
+        self.assertEqual(self.created, [])
 
     def test_personal_cli_without_pat_and_dry_run(self):
         self.write_config(mode="personal", dry_run=True)
