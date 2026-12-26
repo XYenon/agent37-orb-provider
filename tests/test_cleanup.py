@@ -90,8 +90,6 @@ class CleanupTest(unittest.TestCase):
                     return self.reply(200, {"data": instances})
                 if self.path == "/v1/instances/" + INSTANCE:
                     return self.reply(200, test.instance) if test.instance else self.reply(404, {})
-                if self.path == "/v1/templates/amp-orb":
-                    return self.reply(200, {})
                 self.reply(404, {})
 
             def do_POST(self):
@@ -326,6 +324,19 @@ class CleanupTest(unittest.TestCase):
                     "dispatch.sh", success=False, ORB_OPERATION="spawn", ORB_ID=ORB,
                     ORB_TOKEN="test-orb-token"))
                 self.assertEqual(self.created, [])
+
+    def update_config(self, **options):
+        config = json.loads(self.config.read_text())
+        config.update(options)
+        self.config.write_text(json.dumps(config))
+
+    def test_spawn_rejects_custom_templates(self):
+        for template, mapping in [("other", {}), ("amp-orb", {"s": {"template": "other"}})]:
+            self.update_config(template=template, orb_type_map=mapping)
+            result = self.run_script("dispatch.sh", success=False, ORB_OPERATION="spawn",
+                                     ORB_ID=ORB, ORB_TOKEN="test-orb-token", ORB_TYPE="s")
+            self.assertIn("template must be amp-orb or amp-orb-arch", result)
+            self.assertEqual(self.execs, [])
 
     def test_personal_cli_without_pat_and_dry_run(self):
         self.write_config(mode="personal", dry_run=True)

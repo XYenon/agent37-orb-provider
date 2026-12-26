@@ -51,10 +51,6 @@ require_integer() {
 	fi
 }
 
-urlencode() {
-	jq -rn --arg value "$1" '$value | @uri'
-}
-
 shell_quote() {
 	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }

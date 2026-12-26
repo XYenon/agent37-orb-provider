@@ -179,6 +179,9 @@ request_timeout() {
 
 select_options() {
 	local options
+	jq -e --arg default "$CFG_TEMPLATE" '
+		all($default, (. // {})[].template; . == null or . == "amp-orb" or . == "amp-orb-arch")
+	' <<<"$CFG_ORB_TYPE_MAP" >/dev/null || die 'template must be amp-orb or amp-orb-arch in config.json and orb_type_map'
 	options=$(jq -n \
 		--arg default_template "$CFG_TEMPLATE" \
 		--arg default_type "$CFG_TYPE" \
@@ -303,10 +306,6 @@ wait_deleted() {
 
 create_instance() {
 	local body id
-	# The template is the one part of a create that can be checked first, so a missing
-	# or mistyped template fails here instead of as a create error. Reusing an
-	# existing instance never calls this.
-	verify_template "$template"
 	body=$(jq -n \
 		--arg template "$template" \
 		--arg name "$ORB_ID" \
@@ -401,30 +400,6 @@ delete_instance() {
 		esac
 	done
 	return 1
-}
-
-# Retried like the other control-plane calls: a transient 5xx here would otherwise fail
-# a create that could have gone ahead.
-verify_template() {
-	local template=$1 path attempt=1 delay=1
-	path="/v1/templates/$(urlencode "$template")"
-	while :; do
-		check_budget
-		api GET "$path"
-		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
-			return 0
-		fi
-		# The registration commands live in docs/installation.md; do not copy them here.
-		if [ "$HTTP_STATUS" -eq 404 ]; then
-			die "Agent37 template \"$template\" was not found; register it first (see docs/installation.md#register-templates)"
-		fi
-		if [ "$attempt" -ge 3 ] || ! is_retryable_http; then
-			die "template lookup failed with $HTTP_STATUS: $HTTP_BODY"
-		fi
-		sleep "$delay"
-		delay=$((delay * 2))
-		attempt=$((attempt + 1))
-	done
 }
 
 bootstrap_command() {

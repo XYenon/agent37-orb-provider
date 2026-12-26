@@ -1,7 +1,9 @@
+import io
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import threading
 import unittest
@@ -45,7 +47,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -z "$hdr" ] || printf 'docker-content-digest: sha256:{"0" * 64}\\r\\n' >"$hdr"
-[ -z "$out" ] || printf '%s' '{{"entrypoint":["sleep","infinity"]}}' >"$out"
+[ -z "$out" ] || printf '%s' '{{"name":"amp-orb","revision":1,"image_digest":"sha256:{"0" * 64}","entrypoint":null}}' >"$out"
 printf 200""",
         }.items():
             script = tools / name
@@ -57,8 +59,9 @@ printf 200""",
         self.env.pop("AMP_M2M_CLIENT_SECRET", None)
 
     def upgrade(self, *options):
-        return subprocess.run(["bash", ROOT / "install.sh", "install", "--non-interactive", *options],
-                              env=self.env, capture_output=True, text=True, timeout=10)
+        return subprocess.run(
+            ["bash", ROOT / "install.sh", "install", "--non-interactive", "--no-update-images", *options],
+            env=self.env, capture_output=True, text=True, timeout=10)
 
     def test_first_upgrade_restarts_the_provider_with_rotated_token(self):
         result = self.upgrade("--token", "new-token")
@@ -126,7 +129,8 @@ if [ "$1 $2" = 'account list' ]; then printf '%s\\n' '{"accounts":[{}]}'; fi
 
     def test_legacy_upgrade_command_can_disable_cleanup(self):
         result = subprocess.run(
-            ["bash", ROOT / "install.sh", "upgrade", "--non-interactive", "--no-cleanup"],
+            ["bash", ROOT / "install.sh", "upgrade", "--non-interactive", "--no-update-images",
+             "--no-cleanup"],
             env=self.env, capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -169,6 +173,11 @@ class UpdateImagesTest(unittest.TestCase):
 
         self.templates = {}
         self.requests = []
+        self.builds = []
+        self.build_uploads = {}
+        self.build_create_status = None
+        self.build_final_status = "succeeded"
+        self.build_logs = ""
         self.registry_requests = []
         self.registry_manifests = {
             (self.OFFICIAL_REPO, "latest"): {"digest": self.OFFICIAL_DIGEST},
@@ -197,6 +206,33 @@ class UpdateImagesTest(unittest.TestCase):
                 self.record()
                 if self.headers.get("Authorization") != "Bearer test-key":
                     return self.reply(401, {"error": "unauthorized"})
+                if self.path.startswith("/v1/template-builds/"):
+                    build_id = self.path.removeprefix("/v1/template-builds/")
+                    if build_id.endswith("/logs?offset=0"):
+                        return self.reply(200, {
+                            "status": test.build_final_status,
+                            "offset": len(test.build_logs),
+                            "data": test.build_logs,
+                        })
+                    build = next((b for b in test.builds if b["id"] == build_id), None)
+                    if not build:
+                        return self.reply(404, {"error": {"code": "not_found"}})
+                    if test.build_final_status == "failed":
+                        return self.reply(200, {
+                            "id": build_id, "name": build["name"], "status": "failed",
+                            "error": {"code": "build_failed", "message": "test build failure"},
+                        })
+                    if test.build_final_status == "building":
+                        return self.reply(200, {
+                            "id": build_id, "name": build["name"], "status": "building",
+                        })
+                    return self.reply(200, {
+                        "id": build_id, "name": build["name"], "status": "succeeded",
+                        "template": {
+                            "name": build["name"], "revision": len(test.builds),
+                            "image_digest": "sha256:" + "3" * 64,
+                        },
+                    })
                 if self.path.startswith("/v1/templates/"):
                     name = self.path.removeprefix("/v1/templates/")
                     if name in test.templates:
@@ -211,7 +247,42 @@ class UpdateImagesTest(unittest.TestCase):
                 if self.path == "/v1/templates":
                     test.templates[body["name"]] = body
                     return self.reply(201, body)
+                if self.path == "/v1/template-builds":
+                    if test.build_create_status:
+                        return self.reply(test.build_create_status, {
+                            "error": {"code": "insufficient_balance", "message": "test wallet"},
+                        })
+                    build_id = f"tb_{len(test.builds) + 1:020d}"
+                    build = {"id": build_id, "name": body["name"], "body": body}
+                    test.builds.append(build)
+                    return self.reply(201, {
+                        "id": build_id, "name": body["name"], "status": "created",
+                        "upload_url": f"http://127.0.0.1:{self.server.server_port}/uploads/{build_id}",
+                        "expires_at": 0, "max_bytes": 1_000_000_000,
+                    })
+                if self.path.startswith("/v1/template-builds/") and self.path.endswith("/start"):
+                    build_id = self.path.removeprefix("/v1/template-builds/").removesuffix("/start")
+                    build = next((b for b in test.builds if b["id"] == build_id), None)
+                    if not build:
+                        return self.reply(404, {"error": {"code": "not_found"}})
+                    if test.build_final_status == "succeeded":
+                        entrypoint = test.templates.get(build["name"], {}).get("entrypoint")
+                        test.templates[build["name"]] = {
+                            "name": build["name"], "revision": len(test.builds),
+                            "image_digest": "sha256:" + "3" * 64, "entrypoint": entrypoint,
+                        }
+                    return self.reply(200, {"id": build_id, "status": "building"})
                 return self.reply(404, {"error": {"code": "not_found"}})
+
+            def do_PUT(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                if self.path.startswith("/uploads/"):
+                    build_id = self.path.removeprefix("/uploads/")
+                    test.build_uploads[build_id] = raw
+                    self.send_response(200)
+                    self.end_headers()
+                    return
+                self.reply(404, {"error": {"code": "not_found"}})
 
             def do_PATCH(self):
                 raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -299,8 +370,8 @@ class UpdateImagesTest(unittest.TestCase):
         self.addCleanup(self.reg_server.shutdown)
 
         reg_host = f"127.0.0.1:{self.reg_server.server_address[1]}"
-        self.official_base = f"{reg_host}/{self.OFFICIAL_REPO}"
-        self.arch_base = f"{reg_host}/{self.ARCH_REPO}"
+        self.official_base = "us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb"
+        self.arch_base = "ghcr.io/xyenon/arch-orb"
         self.official_image = f"{self.official_base}:latest"
         self.arch_image = f"{self.arch_base}:latest"
 
@@ -316,6 +387,12 @@ for arg in "$@"; do
   fi
   i=$((i + 1))
   case "$arg" in
+    "https://us-central1-docker.pkg.dev/"*)
+      arg="http://${{reg_host}}/${{arg#https://us-central1-docker.pkg.dev/}}"
+      ;;
+    "https://ghcr.io/"*)
+      arg="http://${{reg_host}}/${{arg#https://ghcr.io/}}"
+      ;;
     "https://${{reg_host}}/"*)
       arg="http://${{reg_host}}/${{arg#https://${{reg_host}}/}}"
       ;;
@@ -333,8 +410,6 @@ exec "$real_curl" "$@"
             XDG_DATA_HOME=str(home / "data"),
             SYSTEMCTL_LOG=str(self.systemctl_log),
             AGENT37_API_BASE=f"http://127.0.0.1:{self.server.server_address[1]}",
-            AGENT37_OFFICIAL_IMAGE_REF=self.official_image,
-            AGENT37_ARCH_IMAGE_REF=self.arch_image,
             PATH=f"{tools}:{os.environ['PATH']}",
         )
         self.env.pop("AMP_M2M_CLIENT_SECRET", None)
@@ -348,14 +423,19 @@ exec "$real_curl" "$@"
             timeout=10,
         )
 
-    def test_update_images_updates_only_builtin_templates_with_remote_digests(self):
+    def build_context(self, build):
+        data = self.build_uploads[build["id"]]
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            return {member.name.lstrip("./"): archive.extractfile(member).read().decode()
+                    for member in archive.getmembers() if member.isfile()}
+
+    def test_update_images_builds_only_builtin_templates_with_remote_digests(self):
         config = {
             "agent37_api_key": "test-key",
             "template": "amp-orb",
             "orb_type_map": {
                 "s": {"template": "amp-orb", "type": "default"},
                 "arch-s": {"template": "amp-orb-arch", "type": "default"},
-                "custom-s": {"template": "custom-orb", "type": "default"},
                 "missing-field": {"type": "default"},
             },
         }
@@ -381,34 +461,45 @@ exec "$real_curl" "$@"
         result = self.run_install("install", "--non-interactive")
         self.assertEqual(result.returncode, 0, result.stderr)
 
-        patches = [(path, body) for method, path, body in self.requests if method == "PATCH"]
-        self.assertEqual(
-            patches,
-            [
-                (
-                    "/v1/templates/amp-orb",
-                    {
-                        "image_ref": f"{self.official_base}@{self.OFFICIAL_DIGEST}",
-                        "entrypoint": ["sleep", "infinity"],
-                    },
-                ),
-                (
-                    "/v1/templates/amp-orb-arch",
-                    {"image_ref": f"{self.arch_base}@{self.ARCH_DIGEST}"},
-                ),
-            ],
-        )
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb", "amp-orb-arch"])
+        official_context = self.build_context(self.builds[0])
+        arch_context = self.build_context(self.builds[1])
+        self.assertIn(f"FROM {self.official_base}@{self.OFFICIAL_DIGEST}",
+                      official_context["Dockerfile"])
+        self.assertIn(f"FROM {self.arch_base}@{self.ARCH_DIGEST}", arch_context["Dockerfile"])
+        for context in (official_context, arch_context):
+            self.assertIn(
+                'ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agent37-orb-entrypoint"]',
+                context["Dockerfile"])
+            self.assertIn("COPY orb-entrypoint.sh /usr/local/bin/agent37-orb-entrypoint",
+                          context["Dockerfile"])
+            self.assertIn("tini-amd64", context["Dockerfile"])
+            self.assertIn("usermod -p '*' user", context["Dockerfile"])
+            self.assertIn("bootstrap-cache.sh", context)
+            self.assertIn("orb-entrypoint.sh", context)
+            self.assertIn("hooks/post-restart.sh", context)
+            self.assertNotIn("cache_dirs", context)
+            self.assertIn("allow-symlinked-store = true", context["Dockerfile"])
+        self.assertNotIn("image_ref", self.templates["amp-orb"])
+        self.assertIsNone(self.templates["amp-orb"]["entrypoint"])
+        self.assertNotIn("image_ref", self.templates["amp-orb-arch"])
+        self.assertIsNone(self.templates["amp-orb-arch"]["entrypoint"])
+        self.assertEqual(self.templates["custom-orb"]["image_ref"],
+                         "ghcr.io/example/custom-orb:latest")
         self.assertFalse(any("/v1/templates/custom-orb" in path for _, path, _ in self.requests))
         self.assertFalse(any("/v1/instances" in path for _, path, _ in self.requests))
-        self.assertEqual(
-            sum(1 for method, path, _ in self.requests if method == "GET" and path == "/v1/templates/amp-orb"),
-            1,
-        )
         self.assertTrue(any(path.startswith("/token?") for _, path, _ in self.registry_requests))
+        self.assertFalse(any(method == "HEAD" for method, _, _ in self.registry_requests))
+        self.assertTrue(any(method == "GET" and "/manifests/latest" in path
+                            for method, path, _ in self.registry_requests))
         self.assertEqual(self.config.read_bytes(), config_before)
         self.assertEqual(self.env_file.read_bytes(), env_before)
+        state_file = Path(self.env["XDG_DATA_HOME"]) / "agent37-orb-provider/build-state.json"
+        state = json.loads(state_file.read_text())
+        self.assertEqual(state["amp-orb"]["base_digest"], self.OFFICIAL_DIGEST)
+        self.assertEqual(state["amp-orb-arch"]["base_digest"], self.ARCH_DIGEST)
 
-    def test_update_images_skips_unchanged_digest_and_fixes_secondary_official_entrypoint(self):
+    def test_update_images_converts_image_ref_templates_and_clears_entrypoint_override(self):
         self.config.write_text(json.dumps({
             "agent37_api_key": "test-key",
             "template": "amp-orb-arch",
@@ -427,18 +518,15 @@ exec "$real_curl" "$@"
 
         result = self.run_install("install", "--non-interactive", "--update-images")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('Agent37 template "amp-orb-arch" is already up to date', result.stdout)
-
-        patches = [(path, body) for method, path, body in self.requests if method == "PATCH"]
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb", "amp-orb-arch"])
         self.assertEqual(
-            patches,
-            [
-                ("/v1/templates/amp-orb", {"entrypoint": ["sleep", "infinity"]}),
-            ],
+            [(path, body) for method, path, body in self.requests if method == "PATCH"],
+            [("/v1/templates/amp-orb", {"entrypoint": None})],
         )
-        self.assertEqual(self.templates["amp-orb"]["entrypoint"], ["sleep", "infinity"])
+        self.assertIsNone(self.templates["amp-orb"]["entrypoint"])
+        self.assertIsNone(self.templates["amp-orb-arch"]["entrypoint"])
 
-    def test_update_images_skips_missing_secondary_and_denied_registry_auth(self):
+    def test_install_rejects_image_ref_when_registry_denies_access(self):
         self.config.write_text(json.dumps({
             "agent37_api_key": "test-key",
             "template": "amp-orb-arch",
@@ -455,26 +543,56 @@ exec "$real_curl" "$@"
         self.registry_manifests[(self.ARCH_REPO, "latest")]["token_status"] = 401
 
         result = self.run_install("install", "--non-interactive", "--update-images")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not obtain anonymous registry token", result.stderr)
-        self.assertIn('Agent37 template "amp-orb" is not registered', result.stdout)
+        self.assertIn('Agent37 template "amp-orb-arch" is not a provider-built image',
+                      result.stderr)
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb"])
         self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
 
-    def test_update_images_skips_newly_created_primary_template(self):
+    def test_install_builds_both_missing_templates_by_default(self):
         self.config.write_text(json.dumps({
             "agent37_api_key": "test-key",
             "template": "amp-orb",
         }))
 
-        result = self.run_install("install", "--non-interactive", "--update-images")
+        result = self.run_install("install", "--non-interactive")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any(method == "POST" and path == "/v1/templates"
+                             for method, path, _ in self.requests))
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb", "amp-orb-arch"])
+        for name in ("amp-orb", "amp-orb-arch"):
+            self.assertNotIn("image_ref", self.templates[name])
+            self.assertIsNone(self.templates[name]["entrypoint"])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
 
-        posts = [(path, body) for method, path, body in self.requests if method == "POST"]
-        patches = [(path, body) for method, path, body in self.requests if method == "PATCH"]
-        self.assertEqual(len(posts), 1)
-        self.assertEqual(posts[0][0], "/v1/templates")
-        self.assertEqual(patches, [])
-        self.assertEqual(self.registry_requests, [])
+    def test_upgrade_requires_both_templates_and_retries_only_the_missing_one(self):
+        self.config.write_text(json.dumps({"agent37_api_key": "test-key", "template": "amp-orb"}))
+        self.registry_manifests[(self.ARCH_REPO, "latest")]["token_status"] = 503
+
+        result = self.run_install("upgrade", "--non-interactive")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot use Agent37 template amp-orb-arch", result.stderr)
+        self.assertNotIn("amp-orb-arch", self.templates)
+
+        del self.registry_manifests[(self.ARCH_REPO, "latest")]["token_status"]
+        result = self.run_install("upgrade", "--non-interactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb", "amp-orb-arch"])
+
+    def test_update_images_fails_without_fallback_when_new_template_build_fails(self):
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "template": "amp-orb",
+        }))
+        self.build_create_status = 402
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Agent37 template "amp-orb" is not registered', result.stderr)
+        self.assertEqual(self.builds, [])
+        self.assertNotIn("amp-orb", self.templates)
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
 
     def test_no_update_images_and_uninstall_option_validation(self):
         self.config.write_text(json.dumps({
@@ -484,30 +602,29 @@ exec "$real_curl" "$@"
         self.templates = {
             "amp-orb": {
                 "name": "amp-orb",
-                "image_ref": self.official_image,
-                "entrypoint": ["sleep", "infinity"],
+                "revision": 1,
+                "image_digest": "sha256:" + "3" * 64,
+                "entrypoint": None,
             },
         }
 
         result = self.run_install("upgrade", "--non-interactive", "--no-update-images")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Agent37 template "amp-orb-arch" is not registered', result.stderr)
+        self.assertEqual(self.builds, [])
         self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
         self.assertEqual(self.registry_requests, [])
 
         result_on = self.run_install("upgrade", "--non-interactive", "--no-update-images", "--update-images")
         self.assertEqual(result_on.returncode, 0, result_on.stderr)
-        self.assertEqual(
-            [(path, body) for method, path, body in self.requests if method == "PATCH"],
-            [
-                (
-                    "/v1/templates/amp-orb",
-                    {
-                        "image_ref": f"{self.official_base}@{self.OFFICIAL_DIGEST}",
-                        "entrypoint": ["sleep", "infinity"],
-                    },
-                ),
-            ],
-        )
+        self.assertEqual([build["name"] for build in self.builds], ["amp-orb", "amp-orb-arch"])
+        self.assertNotIn("image_ref", self.templates["amp-orb"])
+        self.assertIsNone(self.templates["amp-orb"]["entrypoint"])
+
+        self.registry_requests.clear()
+        result = self.run_install("upgrade", "--non-interactive", "--no-update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.registry_requests, [])
 
         bad = self.run_install("uninstall", "--yes", "--update-images")
         self.assertNotEqual(bad.returncode, 0)
@@ -519,44 +636,21 @@ exec "$real_curl" "$@"
 
         uninstall_ok = self.run_install("uninstall", "--yes")
         self.assertEqual(uninstall_ok.returncode, 0, uninstall_ok.stderr)
+        state_file = Path(self.env["XDG_DATA_HOME"]) / "agent37-orb-provider/build-state.json"
+        self.assertFalse(state_file.exists())
 
-    def test_update_images_uses_get_and_skips_custom_primary(self):
-        self.config.write_text(json.dumps({
-            "agent37_api_key": "test-key",
-            "template": "custom-orb",
-            "orb_type_map": {
-                "arch-s": {"template": "amp-orb-arch"},
-            },
-        }))
-        self.templates = {
-            "custom-orb": {
-                "name": "custom-orb",
-                "image_ref": "ghcr.io/example/custom-orb:latest",
-                "entrypoint": ["sleep", "infinity"],
-            },
-            "amp-orb-arch": {
-                "name": "amp-orb-arch",
-                "image_ref": self.arch_image,
-            },
-        }
+    def test_install_rejects_custom_templates_before_building(self):
+        for options in ({"template": "custom-orb"},
+                        {"orb_type_map": {"s": {"template": "custom-orb"}}}):
+            with self.subTest(options=options):
+                self.config.write_text(json.dumps({"agent37_api_key": "test-key", **options}))
+                result = self.run_install("install", "--non-interactive")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("template must be amp-orb or amp-orb-arch", result.stderr)
+                self.assertEqual(self.requests, [])
+                self.assertEqual(self.registry_requests, [])
 
-        result = self.run_install("install", "--non-interactive", "--update-images")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(any(method == "HEAD" for method, _, _ in self.registry_requests))
-        self.assertTrue(any(method == "GET" and "/manifests/latest" in path for method, path, _ in self.registry_requests))
-
-        patches = [(path, body) for method, path, body in self.requests if method == "PATCH"]
-        self.assertEqual(
-            patches,
-            [
-                (
-                    "/v1/templates/amp-orb-arch",
-                    {"image_ref": f"{self.arch_base}@{self.ARCH_DIGEST}"},
-                ),
-            ],
-        )
-
-    def test_update_images_skips_patch_when_official_template_is_up_to_date(self):
+    def test_update_images_skips_rebuild_when_base_and_context_unchanged(self):
         self.config.write_text(json.dumps({
             "agent37_api_key": "test-key",
             "template": "amp-orb",
@@ -567,20 +661,147 @@ exec "$real_curl" "$@"
         self.templates = {
             "amp-orb": {
                 "name": "amp-orb",
-                "image_ref": f"{self.official_base}@{self.OFFICIAL_DIGEST}",
+                "image_ref": self.official_image,
                 "entrypoint": ["sleep", "infinity"],
             },
             "amp-orb-arch": {
                 "name": "amp-orb-arch",
-                "image_ref": f"{self.arch_base}@{self.ARCH_DIGEST}",
+                "image_ref": self.arch_image,
+                "entrypoint": ["sleep", "infinity"],
             },
         }
 
         result = self.run_install("install", "--non-interactive", "--update-images")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.builds), 2)
+        self.assertIsNone(self.templates["amp-orb"]["entrypoint"])
+        self.assertIsNone(self.templates["amp-orb-arch"]["entrypoint"])
+        requests_after_first = len(self.requests)
+
+        config = json.loads(self.config.read_text())
+        self.config.write_text(json.dumps(dict(config, cache_dirs=[".other"])))
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.builds), 2)
         self.assertIn('Agent37 template "amp-orb" is already up to date', result.stdout)
         self.assertIn('Agent37 template "amp-orb-arch" is already up to date', result.stdout)
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests[requests_after_first:]))
+
+        self.templates["amp-orb"]["image_digest"] = "sha256:" + "7" * 64
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([b["name"] for b in self.builds[2:]], ["amp-orb"])
+
+    def test_update_images_rebuilds_when_base_digest_changes(self):
+        new_digest = "sha256:" + "4" * 64
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "template": "amp-orb",
+            "orb_type_map": {
+                "arch-s": {"template": "amp-orb-arch"},
+            },
+        }))
+        self.templates = {
+            "amp-orb": {
+                "name": "amp-orb",
+                "image_ref": self.official_image,
+                "entrypoint": ["sleep", "infinity"],
+            },
+            "amp-orb-arch": {
+                "name": "amp-orb-arch",
+                "image_ref": self.arch_image,
+                "entrypoint": ["sleep", "infinity"],
+            },
+        }
+        self.assertEqual(self.run_install("install", "--non-interactive", "--update-images").returncode, 0)
+        self.assertEqual(len(self.builds), 2)
+        self.registry_manifests[(self.OFFICIAL_REPO, "latest")]["digest"] = new_digest
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([build["name"] for build in self.builds],
+                         ["amp-orb", "amp-orb-arch", "amp-orb"])
+        context = self.build_context(self.builds[2])
+        self.assertIn(f"FROM {self.official_base}@{new_digest}", context["Dockerfile"])
+        self.assertIn('Agent37 template "amp-orb-arch" is already up to date', result.stdout)
+
+    def configure_image_ref_templates(self):
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "template": "amp-orb",
+        }))
+        self.templates = {
+            "amp-orb": {
+                "name": "amp-orb",
+                "image_ref": self.official_image,
+                "entrypoint": ["sleep", "infinity"],
+            },
+            "amp-orb-arch": {
+                "name": "amp-orb-arch",
+                "image_ref": self.arch_image,
+            },
+        }
+
+    def test_update_images_fails_without_fallback_when_build_fails(self):
+        self.configure_image_ref_templates()
+        self.build_create_status = 402
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not create Agent37 image build", result.stderr)
+        self.assertIn('Agent37 template "amp-orb" is not a provider-built image', result.stderr)
+        self.assertEqual(self.builds, [])
         self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
+        self.assertEqual(self.templates["amp-orb"]["image_ref"], self.official_image)
+        state_file = Path(self.env["XDG_DATA_HOME"]) / "agent37-orb-provider/build-state.json"
+        self.assertFalse(state_file.exists())
+
+    def test_update_images_keeps_existing_built_template_when_rebuild_fails(self):
+        new_digest = "sha256:" + "4" * 64
+        self.configure_image_ref_templates()
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        built_digest = self.templates["amp-orb"]["image_digest"]
+        requests_after_first = len(self.requests)
+        self.registry_manifests[(self.OFFICIAL_REPO, "latest")]["digest"] = new_digest
+        self.build_create_status = 402
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("image build failed for amp-orb", result.stderr)
+        self.assertEqual(self.templates["amp-orb"]["image_digest"], built_digest)
+        self.assertNotIn("image_ref", self.templates["amp-orb"])
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests[requests_after_first:]))
+
+    def test_update_images_reports_build_logs_and_fails_without_fallback(self):
+        self.configure_image_ref_templates()
+        self.build_final_status = "failed"
+        self.build_logs = "step 1: FROM base\nstep 2: RUN false\n"
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("test build failure", result.stderr)
+        self.assertIn("build log: step 2: RUN false", result.stderr)
+        self.assertIn('Agent37 template "amp-orb" is not a provider-built image', result.stderr)
+        self.assertEqual(len(self.builds), 1)
+        self.assertFalse(any(method == "PATCH" for method, _, _ in self.requests))
+        state_file = Path(self.env["XDG_DATA_HOME"]) / "agent37-orb-provider/build-state.json"
+        self.assertFalse(state_file.exists())
+
+    def test_update_images_times_out_and_reports_build_logs(self):
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "template": "amp-orb",
+        }))
+        self.build_final_status = "building"
+        self.build_logs = "still compiling\n"
+        self.env["AGENT37_ORB_BUILD_TIMEOUT_SECONDS"] = "0"
+
+        result = self.run_install("install", "--non-interactive", "--update-images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("did not finish within 0s", result.stderr)
+        self.assertIn("build log: still compiling", result.stderr)
+        self.assertEqual(len(self.builds), 1)
 
     def test_update_images_fails_on_token_endpoint_server_error(self):
         self.config.write_text(json.dumps({

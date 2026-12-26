@@ -24,8 +24,8 @@ SOURCE_URL=${AGENT37_ORB_SOURCE_URL:-$REPO_URL/archive/refs/heads/$REF.tar.gz}
 API_BASE=${AGENT37_API_BASE:-https://api.agent37.com}
 API_BASE=${API_BASE%/}
 AMP_INSTALL_URL='https://ampcode.com/install.sh'
-OFFICIAL_IMAGE_REF=${AGENT37_OFFICIAL_IMAGE_REF:-us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest}
-ARCH_IMAGE_REF=${AGENT37_ARCH_IMAGE_REF:-ghcr.io/xyenon/arch-orb:latest}
+OFFICIAL_IMAGE_REF='us-central1-docker.pkg.dev/amp-prod-0/amp-orb/amp-orb:latest'
+ARCH_IMAGE_REF='ghcr.io/xyenon/arch-orb:latest'
 
 SERVICE=agent37-orb-provider.service
 DISK_SERVICE=agent37-orb-provider-disk-grow.service
@@ -34,6 +34,7 @@ CLEANUP_SERVICE=agent37-orb-provider-cleanup.service
 CLEANUP_TIMER=agent37-orb-provider-cleanup.timer
 UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER" "$CLEANUP_SERVICE" "$CLEANUP_TIMER")
 SCRIPTS=(common.sh dispatch.sh disk-grow.sh cleanup.sh)
+IMAGE_FILES=(bootstrap-cache.sh orb-entrypoint.sh hooks/post-image-update.sh hooks/post-restart.sh)
 ENV_EXAMPLE=''
 
 USER_NAME=${USER:-$(id -un)}
@@ -68,7 +69,6 @@ unset AMP_M2M_CLIENT_SECRET
 config_updated=0
 update_images=1
 update_images_given=0
-created_template=''
 install_amp=1
 install_amp_given=0
 non_interactive=0
@@ -82,9 +82,9 @@ HTTP_STATUS=''
 HTTP_HEADERS=''
 HTTP_BODY=''
 HTTP_ERROR=''
-PRIMARY_TEMPLATE_BODY=''
 REGISTRY_ACCEPT='application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
 RESOLVED_DIGEST=''
+BUILD_STATE_FILE=''
 
 log() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -267,6 +267,7 @@ resolve_paths() {
 	CONFIG_FILE=$CONFIG_DIR/config.json
 	ENV_FILE=$CONFIG_DIR/env
 	STATE_FILE=$DATA_DIR/install-state
+	BUILD_STATE_FILE=$DATA_DIR/build-state.json
 	RUNTIME_DIR=$XDG_RUNTIME_DIR/agent37-orb-provider
 }
 
@@ -293,7 +294,7 @@ check_source_files() {
 		fetch_source_files
 	fi
 	ENV_EXAMPLE=$SCRIPT_DIR/env.example
-	for file in "${SCRIPTS[@]}" "${UNITS[@]}" env.example; do
+	for file in "${SCRIPTS[@]}" "${UNITS[@]}" "${IMAGE_FILES[@]}" env.example; do
 		[ -f "$SCRIPT_DIR/$file" ] || die "missing $file next to install.sh"
 	done
 }
@@ -317,7 +318,7 @@ check_install_dependencies() {
 	local cmd path
 	command -v systemctl >/dev/null 2>&1 || die "systemctl is required"
 	systemctl --user show-environment >/dev/null 2>&1 || die "systemd user manager is not available"
-	for cmd in curl jq flock; do
+	for cmd in curl jq flock tar; do
 		type -P "$cmd" >/dev/null || die "$cmd is required"
 	done
 	if [ ! -x "$HOME_DIR/.local/bin/amp" ]; then
@@ -398,8 +399,13 @@ require_no_whitespace() { # <label> <value>
 
 validate_instance_config() {
 	case "$template" in
-	*[!A-Za-z0-9._-]*) die "template contains invalid characters: $template" ;;
+	amp-orb | amp-orb-arch) ;;
+	*) die "template must be amp-orb or amp-orb-arch: $template" ;;
 	esac
+	if [ -f "$CONFIG_FILE" ]; then
+		jq -e 'all((.orb_type_map // {})[].template; . == null or . == "amp-orb" or . == "amp-orb-arch")' \
+			"$CONFIG_FILE" >/dev/null || die 'orb_type_map template must be amp-orb or amp-orb-arch'
+	fi
 	case "$region" in
 	*[!A-Za-z0-9-]*) die "region contains invalid characters: $region" ;;
 	esac
@@ -468,33 +474,9 @@ template_api() {
 	http_request "$API_BASE$path" "${args[@]}"
 }
 
-has_sleep_entrypoint() {
-	jq -e '.entrypoint == ["sleep","infinity"]' >/dev/null 2>&1 <<<"${1-$HTTP_BODY}"
-}
-
-create_template() {
-	local ref=$OFFICIAL_IMAGE_REF body
-	if [ "$image" = arch ]; then ref=$ARCH_IMAGE_REF; fi
-	body=$(jq -cn --arg name "$template" --arg ref "$ref" --arg image "$image" \
-		'{name: $name, image_ref: $ref} + (if $image == "official" then {entrypoint: ["sleep", "infinity"]} else {} end)')
-	log "registering Agent37 template \"$template\" from $ref (this can take a few minutes)"
-	template_api POST '/v1/templates' "$body" 300
-	case "$HTTP_STATUS" in
-	2[0-9][0-9])
-		created_template=$template
-		log "registered Agent37 template \"$template\""
-		;;
-	*) die "could not register Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
-	esac
-}
-
 image_ref_without_tag() {
 	local ref=${1%%@*}
 	if [[ "${ref##*/}" == *:* ]]; then printf '%s' "${ref%:*}"; else printf '%s' "$ref"; fi
-}
-
-image_ref_digest() {
-	[[ "$1" == *@sha256:* ]] && printf '%s' "${1##*@}" || true
 }
 
 http_header_value() {
@@ -523,7 +505,7 @@ resolve_remote_digest() {
 			realm=$(sed -nE 's/.*[[:space:],]realm="([^"]*)".*/\1/p' <<<"$challenge" | head -n 1)
 		fi
 		if [ -z "${realm:-}" ]; then
-			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			warn "could not obtain anonymous registry token for $ref; skipping image build"
 			return 1
 		fi
 		service=$(sed -nE 's/.*[[:space:],]service="([^"]*)".*/\1/p' <<<"$challenge" | head -n 1)
@@ -534,14 +516,17 @@ resolve_remote_digest() {
 		case "$HTTP_STATUS" in
 		2[0-9][0-9]) ;;
 		401 | 403)
-			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			warn "could not obtain anonymous registry token for $ref; skipping image build"
 			return 1
 			;;
-		*) die "could not fetch registry token from $realm (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}" ;;
+		*)
+			warn "could not fetch registry token from $realm (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}"
+			return 1
+			;;
 		esac
 		token=$(jq -r '.token // .access_token // empty' <<<"$HTTP_BODY" 2>/dev/null || true)
 		if [ -z "$token" ]; then
-			warn "could not obtain anonymous registry token for $ref; skipping image update"
+			warn "could not obtain anonymous registry token for $ref; skipping image build"
 			return 1
 		fi
 		http_request "$url" "${args[@]}" -H "Authorization: Bearer $token"
@@ -549,75 +534,245 @@ resolve_remote_digest() {
 	case "$HTTP_STATUS" in
 	2[0-9][0-9]) ;;
 	401 | 403)
-		warn "registry denied anonymous access to $ref (HTTP $HTTP_STATUS); skipping image update"
+		warn "registry denied anonymous access to $ref (HTTP $HTTP_STATUS); skipping image build"
 		return 1
 		;;
-	*) die "could not resolve remote digest for $ref (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}" ;;
+	*)
+		warn "could not resolve remote digest for $ref (HTTP $HTTP_STATUS): ${HTTP_ERROR:-$HTTP_STATUS}"
+		return 1
+		;;
 	esac
 	digest=$(http_header_value "$HTTP_HEADERS" docker-content-digest)
-	[[ "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]] || die "registry returned invalid digest for $ref: ${digest:-<empty>}"
+	if [[ ! "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+		warn "registry returned invalid digest for $ref: ${digest:-<empty>}"
+		return 1
+	fi
 	RESOLVED_DIGEST=${digest,,}
 }
 
-update_template_image() {
-	local name=$1 target_ref=$2 path="/v1/templates/$1" template_body current_ref target_base new_ref digest body
-	local needs_image=0 needs_entrypoint=0
-	if [ "$name" = "$created_template" ]; then
-		log "Agent37 template \"$name\" was just created; skipping redundant image update"
-		return 0
-	fi
-	if [ "$name" = "$template" ] && [ -n "$PRIMARY_TEMPLATE_BODY" ]; then
-		template_body=$PRIMARY_TEMPLATE_BODY
-	else
-		template_api GET "$path"
-		case "$HTTP_STATUS" in
-		2[0-9][0-9]) template_body=$HTTP_BODY ;;
-		404)
-			log "Agent37 template \"$name\" is not registered; skipping image update"
-			return 0
-			;;
-		*) die "could not check Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
-		esac
-	fi
-	current_ref=$(jq -r '.image_ref // empty' <<<"$template_body" 2>/dev/null || true)
-	target_base=$(image_ref_without_tag "$target_ref")
-	digest=$(image_ref_digest "$target_ref")
-	if [ -n "$digest" ]; then
-		new_ref=$target_ref
-	else
-		resolve_remote_digest "$target_ref" || return 0
-		digest=$RESOLVED_DIGEST
-		new_ref="${target_base}@${digest}"
-	fi
-	if [ "$(image_ref_without_tag "$current_ref")" != "$target_base" ] || [ "$(image_ref_digest "$current_ref")" != "$digest" ]; then
-		needs_image=1
-	fi
-	if [ "$name" = amp-orb ] && ! has_sleep_entrypoint "$template_body"; then
-		needs_entrypoint=1
-	fi
-	if [ "$needs_image" = 0 ] && [ "$needs_entrypoint" = 0 ]; then
-		log "Agent37 template \"$name\" is already up to date ($new_ref)"
-		return 0
-	fi
-	body=$(jq -cn --arg ref "$new_ref" --arg name "$name" --argjson img "$needs_image" --argjson ent "$needs_entrypoint" '
-		(if $img == 1 then {image_ref: $ref} else {} end)
-		+ (if $ent == 1 or ($name == "amp-orb" and $img == 1) then {entrypoint: ["sleep", "infinity"]} else {} end)
-	')
-	if [ "$needs_image" = 1 ]; then
-		log "updating Agent37 template \"$name\" to $new_ref (this can take a few minutes)"
-	else
-		log "updating Agent37 template \"$name\" entrypoint to sleep infinity"
-	fi
-	template_api PATCH "$path" "$body" 300
-	case "$HTTP_STATUS" in
-	2[0-9][0-9]) log "updated Agent37 template \"$name\"" ;;
-	*) die "could not update Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
-	esac
+build_context_hash() {
+	local dockerfile=$1 crc size _
+	read -r crc size _ < <(
+		{
+			printf '%s\n' "$dockerfile"
+			for file in "${IMAGE_FILES[@]}"; do
+				printf '%s\n' "$file"
+				cat "$SCRIPT_DIR/$file"
+			done
+		} | cksum
+	)
+	printf '%s-%s' "$crc" "$size"
 }
 
-update_template_images() {
-	update_template_image amp-orb "$OFFICIAL_IMAGE_REF"
-	update_template_image amp-orb-arch "$ARCH_IMAGE_REF"
+build_state_set() {
+	local name=$1 base_digest=$2 context_hash=$3 image_digest=$4 tmp=$TMP_DIR/build-state.json
+	local state='{}'
+	if [ -f "$BUILD_STATE_FILE" ] && jq -e 'type == "object"' "$BUILD_STATE_FILE" >/dev/null 2>&1; then
+		state=$(cat "$BUILD_STATE_FILE") || die "cannot read $BUILD_STATE_FILE"
+	fi
+	jq --arg name "$name" --arg base "$base_digest" --arg hash "$context_hash" \
+		--arg image "$image_digest" \
+		'.[$name] = {base_digest: $base, context_hash: $hash, image_digest: $image}' <<<"$state" >"$tmp" ||
+		die "cannot update $BUILD_STATE_FILE"
+	install -d -m 755 "$DATA_DIR"
+	install -m 644 "$tmp" "$BUILD_STATE_FILE"
+	rm -f "$tmp"
+}
+
+is_built_template() {
+	jq -e '(.image_ref // "") == "" and (.image_digest // "") != ""' >/dev/null 2>&1 <<<"$1"
+}
+
+check_template() {
+	local name=$1 path
+	path="/v1/templates/$(urlencode "$name")"
+	template_api GET "$path"
+	case "$HTTP_STATUS" in
+	200) ;;
+	404)
+		warn "Agent37 template \"$name\" is not registered; run ./install.sh install with image builds enabled"
+		return 1
+		;;
+	*)
+		warn "could not check Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)"
+		return 1
+		;;
+	esac
+	if ! is_built_template "$HTTP_BODY"; then
+		warn "Agent37 template \"$name\" is not a provider-built image; run ./install.sh install with image builds enabled"
+		return 1
+	fi
+	if jq -e '.entrypoint != null' >/dev/null 2>&1 <<<"$HTTP_BODY"; then
+		template_api PATCH "$path" '{"entrypoint":null}' 30
+		case "$HTTP_STATUS" in
+		2[0-9][0-9]) ;;
+		*)
+			warn "could not clear Agent37 template \"$name\" entrypoint override (HTTP $HTTP_STATUS): $(template_error_detail)"
+			return 1
+			;;
+		esac
+		template_api GET "$path"
+		if [ "$HTTP_STATUS" != 200 ] || ! jq -e '.entrypoint == null' >/dev/null 2>&1 <<<"$HTTP_BODY"; then
+			warn "Agent37 template \"$name\" was patched, but its entrypoint still looks wrong"
+			return 1
+		fi
+		log "Agent37 template \"$name\" entrypoint override is cleared"
+	fi
+	log "Agent37 template \"$name\" is registered"
+}
+
+submit_template_build() {
+	local name=$1 file=$2 size body id upload_url
+	size=$(wc -c <"$file" | tr -d ' ')
+	body=$(jq -cn --arg name "$name" --argjson size "$size" '{name: $name, size_bytes: $size}')
+	template_api POST '/v1/template-builds' "$body"
+	if [[ $HTTP_STATUS != 2[0-9][0-9] ]]; then
+		warn "could not create Agent37 image build for $name (HTTP $HTTP_STATUS): $(template_error_detail)"
+		return 1
+	fi
+	id=$(jq -r '.id // empty' <<<"$HTTP_BODY")
+	upload_url=$(jq -r '.upload_url // empty' <<<"$HTTP_BODY")
+	if [ -z "$id" ] || [ -z "$upload_url" ]; then
+		warn "Agent37 image build response for $name is missing id or upload_url"
+		return 1
+	fi
+
+	http_request "$upload_url" -X PUT -H 'Expect:' --data-binary @"$file" --max-time 120
+	if [[ $HTTP_STATUS != 2[0-9][0-9] ]]; then
+		warn "could not upload Agent37 image build context (HTTP $HTTP_STATUS)"
+		return 1
+	fi
+	template_api POST "/v1/template-builds/$id/start"
+	if [[ $HTTP_STATUS != 2[0-9][0-9] ]]; then
+		warn "could not start Agent37 image build $id (HTTP $HTTP_STATUS): $(template_error_detail)"
+		return 1
+	fi
+	log "waiting for Agent37 image build $id for $name"
+	template_build_poll "$id" "$name"
+}
+
+template_build_logs() {
+	local id=$1 data
+	template_api GET "/v1/template-builds/$id/logs?offset=0"
+	if [ "$HTTP_STATUS" != 200 ]; then
+		return 0
+	fi
+	data=$(jq -r '.data // empty' <<<"$HTTP_BODY" 2>/dev/null || true)
+	[ -n "$data" ] || return 0
+	printf '%s\n' "$data" | tail -n 40 | sed 's/^/  build log: /' >&2
+}
+
+template_build_poll() {
+	local id=$1 name=$2 timeout=${AGENT37_ORB_BUILD_TIMEOUT_SECONDS:-2700}
+	local poll=${AGENT37_ORB_BUILD_POLL_SECONDS:-5}
+	local deadline status code message last_status=''
+	deadline=$(($(date +%s) + timeout))
+	while :; do
+		template_api GET "/v1/template-builds/$id"
+		if [ "$HTTP_STATUS" != 200 ]; then
+			warn "could not read Agent37 image build $id (HTTP $HTTP_STATUS): $(template_error_detail)"
+			return 1
+		fi
+		status=$(jq -r '.status // empty' <<<"$HTTP_BODY" 2>/dev/null || true)
+		if [ "$status" != "$last_status" ]; then
+			log "Agent37 image build $id status: ${status:-<empty>}"
+			last_status=$status
+		fi
+		case "$status" in
+		succeeded) return 0 ;;
+		failed)
+			code=$(jq -r '.error.code // "build_failed"' <<<"$HTTP_BODY")
+			message=$(jq -r '.error.message // empty' <<<"$HTTP_BODY")
+			warn "Agent37 image build for $name failed (${code}${message:+: $message})"
+			break
+			;;
+		created | building | ingesting) ;;
+		*)
+			warn "Agent37 image build for $name returned unknown status: ${status:-<empty>}"
+			break
+			;;
+		esac
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			warn "Agent37 image build for $name did not finish within ${timeout}s"
+			break
+		fi
+		sleep "$poll"
+	done
+	template_build_logs "$id"
+	return 1
+}
+
+build_template_image() {
+	local name=$1 target_ref=$2 path
+	local template_body='' base_digest pinned_ref dockerfile context_hash
+	local context_dir context_file file revision image_digest
+	path="/v1/templates/$(urlencode "$name")"
+	template_api GET "$path"
+	case "$HTTP_STATUS" in
+	200) template_body=$HTTP_BODY ;;
+	404) ;; # The cloud build creates the missing template.
+	*)
+		warn "could not check Agent37 template \"$name\" (HTTP $HTTP_STATUS): $(template_error_detail)"
+		return 1
+		;;
+	esac
+	resolve_remote_digest "$target_ref" || return 1
+	base_digest=$RESOLVED_DIGEST
+	pinned_ref="$(image_ref_without_tag "$target_ref")@$base_digest"
+	dockerfile=$(cat <<EOF
+FROM $pinned_ref
+USER root
+COPY bootstrap-cache.sh /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh
+COPY orb-entrypoint.sh /usr/local/bin/agent37-orb-entrypoint
+COPY hooks/post-image-update.sh /usr/local/lib/agent37-orb-cache/hooks/post-image-update.sh
+COPY hooks/post-restart.sh /usr/local/lib/agent37-orb-cache/hooks/post-restart.sh
+RUN curl -fsSL -o /usr/bin/tini "https://github.com/krallin/tini/releases/download/v0.19.0/tini-amd64" \
+ && echo "93dcc18adc78c65a028a84799ecf8ad40c936fdfc5f2a57b1acda5a8117fa82c  /usr/bin/tini" | sha256sum -c - \
+ && chmod 0755 /usr/bin/tini /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh /usr/local/bin/agent37-orb-entrypoint /usr/local/lib/agent37-orb-cache/hooks/*.sh \
+ && tini --version \
+ && mkdir -p /etc/nix \
+ && printf '\nallow-symlinked-store = true\n' >> /etc/nix/nix.conf \
+ && usermod -p '*' user
+USER user
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/agent37-orb-entrypoint"]
+EOF
+	)
+	context_hash=$(build_context_hash "$dockerfile")
+	if is_built_template "$template_body" &&
+		jq -e --arg name "$name" --arg base "$base_digest" --arg hash "$context_hash" \
+			--slurpfile state "$BUILD_STATE_FILE" '
+				$state[0][$name] as $saved |
+				$saved.base_digest == $base and $saved.context_hash == $hash
+				and $saved.image_digest == .image_digest
+			' <<<"$template_body" >/dev/null 2>&1; then
+		log "Agent37 template \"$name\" is already up to date ($pinned_ref)"
+		return 0
+	fi
+	context_dir=$TMP_DIR/image-build-$name
+	context_file=$TMP_DIR/image-build-$name.tar.gz
+	mkdir -p "$context_dir/hooks"
+	for file in "${IMAGE_FILES[@]}"; do
+		cp "$SCRIPT_DIR/$file" "$context_dir/$file"
+	done
+	printf '%s\n' "$dockerfile" >"$context_dir/Dockerfile"
+	if ! tar -czf "$context_file" -C "$context_dir" .; then
+		warn "could not pack Agent37 image build context for $name"
+		return 1
+	fi
+	log "building Agent37 template \"$name\" from $pinned_ref"
+	submit_template_build "$name" "$context_file" || return 1
+	revision=$(jq -r '.template.revision // empty' <<<"$HTTP_BODY")
+	image_digest=$(jq -r '.template.image_digest // empty' <<<"$HTTP_BODY")
+	build_state_set "$name" "$base_digest" "$context_hash" "$image_digest"
+	log "built Agent37 template \"$name\" (revision ${revision:-unknown}, digest ${image_digest:-unknown})"
+}
+
+prepare_template() {
+	local name=$1 ref=$2
+	if [ "$update_images" = 1 ]; then
+		build_template_image "$name" "$ref" || warn "Agent37 image build failed for $name; checking existing template"
+	fi
+	check_template "$name" || die "cannot use Agent37 template $name"
 }
 
 # Follow EnvironmentFile quoting and continuations without evaluating values.
@@ -694,49 +849,6 @@ load_existing_config() {
 	saved_cleanup_mode=${saved[7]}
 	cleanup_mode=${cleanup_mode:-$saved_cleanup_mode}
 	m2m_client_id=${m2m_client_id:-${saved[8]}}
-}
-
-check_template() {
-	local path problem=''
-	PRIMARY_TEMPLATE_BODY=''
-	path="/v1/templates/$(urlencode "$template")"
-	template_api GET "$path"
-	case "$HTTP_STATUS" in
-	2[0-9][0-9]) ;;
-	404) problem=missing ;;
-	*) die "could not check Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
-	esac
-	if [ -z "$problem" ] && [ "$image" = official ] && ! has_sleep_entrypoint; then
-		problem=entrypoint
-	fi
-	if [ -z "$problem" ]; then
-		PRIMARY_TEMPLATE_BODY=$HTTP_BODY
-		if [ "$image" = official ]; then
-			log "Agent37 template \"$template\" is registered with entrypoint sleep infinity"
-		else
-			log "Agent37 template \"$template\" is registered"
-		fi
-		return 0
-	fi
-	if [ "$problem" = missing ]; then
-		create_template
-	else
-		log "patching Agent37 template \"$template\" entrypoint to sleep infinity"
-		template_api PATCH "$path" '{"entrypoint":["sleep","infinity"]}' 30
-		case "$HTTP_STATUS" in
-		2[0-9][0-9]) log "patched Agent37 template \"$template\"" ;;
-		*) die "could not patch Agent37 template \"$template\" (HTTP $HTTP_STATUS): $(template_error_detail)" ;;
-		esac
-		template_api GET "$path"
-		case "$HTTP_STATUS" in
-		2[0-9][0-9]) ;;
-		*) die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong" ;;
-		esac
-		has_sleep_entrypoint ||
-			die "Agent37 template \"$template\" was patched, but its entrypoint still looks wrong"
-		PRIMARY_TEMPLATE_BODY=$HTTP_BODY
-		log "Agent37 template \"$template\" entrypoint is now sleep infinity"
-	fi
 }
 
 gather_cleanup_config() {
@@ -1053,10 +1165,8 @@ do_install() {
 	if [ -f "$UNIT_DIR/$SERVICE" ]; then provider_unit_before=1; fi
 	if [ "$non_interactive" = 0 ] && has_terminal; then interactive=1; fi
 	gather_config "$interactive" "$existing"
-	check_template
-	if [ "$update_images" = 1 ]; then
-		update_template_images
-	fi
+	prepare_template amp-orb "$OFFICIAL_IMAGE_REF"
+	prepare_template amp-orb-arch "$ARCH_IMAGE_REF"
 	if [ "$existing" = 1 ]; then
 		log "existing installation found; updating files"
 	else
@@ -1148,7 +1258,7 @@ do_uninstall() {
 	rmdir "$UNIT_DIR/default.target.wants" "$UNIT_DIR/timers.target.wants" 2>/dev/null || true
 	rmdir "$UNIT_DIR" 2>/dev/null || true
 	rmdir "$(dirname "$UNIT_DIR")" 2>/dev/null || true
-	rm -f "$STATE_FILE"
+	rm -f "$STATE_FILE" "$BUILD_STATE_FILE"
 	for file in "${SCRIPTS[@]}"; do
 		rm -f "$DATA_DIR/$file"
 	done

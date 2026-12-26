@@ -69,7 +69,7 @@ These defaults apply whenever a job does not specify an `ORB_TYPE` or when the g
 
 | JSON Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `template` | `string` | `amp-orb` | Workspace template registered in Agent37. |
+| `template` | `string` | `amp-orb` | Choose `amp-orb` or `amp-orb-arch`. The same restriction applies to `orb_type_map` entries. |
 | `region` | `string` | `us` | Region for new instances (`us`, `eu`, `ap-south`). |
 | `type` | `string` | `default` | Virtualization backend: `default` (lightweight container), `performance`, or `vm` (microVM). |
 | `resources` | `object` | `{"cpu":2,"memory":4,"disk":2}` | Default resource allocation for unmapped jobs. |
