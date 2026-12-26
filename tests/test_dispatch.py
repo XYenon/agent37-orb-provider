@@ -289,6 +289,65 @@ class DispatchTest(Agent37Case):
                     ORB_TOKEN="test-orb-token"))
                 self.assertEqual(self.created, [])
 
+    def test_spawn_creates_with_an_idempotency_key_and_blocks_wake_by_url(self):
+        self.instance = None
+        self.spawn()
+        self.assertEqual(self.create_keys, [ORB])
+        self.assertIs(self.created[0]["auto_wake"], False)
+        self.assertIs(self.created[0]["auto_sleep"], False)
+        self.assertEqual(self.created[0]["resources"], {"cpu": 2, "memory": 4, "disk": 5})
+        self.assertNotIn("auto_delete_seconds", self.created[0])
+        self.assertEqual(self.created[0]["metadata"], {"amp_orb_id": ORB})
+        defaults = json.loads((ROOT / "config.example.json").read_text())["cache_dirs"]
+        self.assertEqual(self.created[0]["env"], {"ORB_MOUNT_PATH": "/home/user/workspace",
+                                              "ORB_CACHE_DIRS": "\n".join(defaults)})
+
+    def test_spawn_sets_auto_delete_seconds_only_when_configured(self):
+        self.set_config(auto_delete_seconds=86400)
+        self.instance = None
+        self.spawn()
+        self.assertEqual(self.created[-1]["auto_delete_seconds"], 86400)
+        self.set_config(auto_delete_seconds=60)
+        self.instance = None
+        output = self.spawn(success=False)
+        self.assertEqual(len(self.created), 1)
+        self.assertIn("auto_delete_seconds must be at least 3600 (got 60)", output)
+
+    def test_spawn_resends_a_create_that_failed_or_got_no_answer(self):
+        self.instance = None
+        self.create_replies = [(503, None), (0, None)]
+        output = self.spawn()
+        self.assertEqual(self.create_keys, [ORB] * 3)
+        self.assertIn("retrying create in 1s after 503", output)
+        self.assertIn("retrying create in 2s after 000", output)
+        self.created.clear()
+        self.instance = None
+        self.create_replies = [(503, None)] * 3
+        output = self.spawn(success=False)
+        self.assertEqual(self.create_keys, [ORB] * 6)
+        self.assertEqual(len(self.created), 3)
+        self.assertIn("POST /v1/instances failed with 503", output)
+
+    def test_spawn_uses_the_instance_a_failed_create_left_behind(self):
+        self.instance = None
+        self.create_replies = [(502, {
+            "id": INSTANCE, "status": "failed", "metadata": {"amp_orb_id": ORB},
+            "status_reason": {"code": "provisioning_failed", "message": "container exited"},
+        })]
+        output = self.spawn(success=False)
+        self.assertEqual(self.create_keys, [ORB])
+        self.assertEqual(len(self.created), 1)
+        self.assertIn(f"instance {INSTANCE} now exists; using it", output)
+        self.assertIn(f"instance {INSTANCE} is failed: provisioning_failed: container exited", output)
+
+    def test_spawn_without_a_valid_key_sends_one_create_only(self):
+        self.instance = None
+        self.create_replies = [(503, None)]
+        output = self.spawn(ORB + "/tools", success=False)
+        self.assertEqual(self.create_keys, [None])
+        self.assertEqual(len(self.created), 1)
+        self.assertIn("POST /v1/instances failed with 503", output)
+
     def test_missing_bootstrap_reports_what_the_bootstrap_logged(self):
         self.set_config(bootstrap_check_timeout_seconds=1,
                         bootstrap_log=str(self.base / ".cache/amp/logs/bootstrap.log"))

@@ -1,11 +1,8 @@
 #!/usr/bin/env bash
 # Shared Agent37 client and lifecycle state for provider scripts.
 #
-# Sourced, never executed. Both scripts run under `set -euo pipefail` and source
-# this file after they set LOG_TAG, CFG_DEBUG, CFG_API_BASE, CFG_API_KEY,
-# CFG_EXEC_BASE, CFG_API_TIMEOUT_SECONDS, CFG_LOCK_WAIT_SECONDS,
-# CFG_EXEC_RETRY_ATTEMPTS and CFG_EXEC_RETRY_MAX_DELAY, and after they define
-# log_prefix().
+# Sourced, never executed. Callers load their configuration and define
+# log_prefix() before using the client.
 #
 # A script that runs under a wall-clock budget overrides budget_check() and
 # http_timeout(); the defaults below do neither.
@@ -129,9 +126,11 @@ http_timeout() {
 	bounded_lock_timeout "$CFG_API_TIMEOUT_SECONDS"
 }
 
+# headers holds any further request headers, one per line. They reach curl on
+# stdin with the auth header, so neither appears in a process list.
 http_request() {
-	local method=$1 url=$2 auth=$3 data=${4-}
-	local timeout
+	local method=$1 url=$2 auth=$3 data=${4-} headers=${5-}
+	local timeout header_lines=$auth
 	if ! timeout=$(http_timeout); then
 		HTTP_STATUS=000
 		HTTP_BODY='request time budget exhausted'
@@ -142,7 +141,10 @@ http_request() {
 	if [ -n "$data" ]; then
 		curl_args+=(-H 'Content-Type: application/json' --data "$data")
 	fi
-	if HTTP_STATUS=$(printf '%s\n' "$auth" | curl -q -H @- "${curl_args[@]}" 2>"$CURL_ERR"); then
+	if [ -n "$headers" ]; then
+		header_lines+=$'\n'"$headers"
+	fi
+	if HTTP_STATUS=$(printf '%s\n' "$header_lines" | curl -q -H @- "${curl_args[@]}" 2>"$CURL_ERR"); then
 		HTTP_BODY=$(cat "$RESPONSE_FILE")
 	else
 		HTTP_STATUS=000
@@ -151,12 +153,8 @@ http_request() {
 }
 
 api() {
-	local method=$1 path=$2 data=${3-} headers="Authorization: Bearer $CFG_API_KEY"
-	if [[ $method == POST && $path == /v1/instances ]]; then
-		[[ ${ORB_ID:-} =~ ^[a-zA-Z0-9_-]{1,255}$ ]] || die 'invalid ORB_ID for Idempotency-Key'
-		headers+=$'\n'"Idempotency-Key: $ORB_ID"
-	fi
-	http_request "$method" "$CFG_API_BASE$path" "$headers" "$data"
+	local method=$1 path=$2 data=${3-} headers=${4-}
+	http_request "$method" "$CFG_API_BASE$path" "Authorization: Bearer $CFG_API_KEY" "$data" "$headers"
 	debug "$method $path -> $HTTP_STATUS"
 }
 
@@ -179,8 +177,7 @@ retry_request() {
 		if [ "$HTTP_STATUS" -ge 200 ] && [ "$HTTP_STATUS" -lt 300 ]; then
 			return 0
 		fi
-		# A lost create response is safe to retry with the same idempotency key.
-		if [ "$attempt" -ge "$attempts" ] || { [[ $HTTP_STATUS:$method:$path != 000:POST:/v1/instances ]] && ! is_retryable_http; }; then
+		if [ "$attempt" -ge "$attempts" ] || ! is_retryable_http; then
 			die "$method $path failed with $HTTP_STATUS: $HTTP_BODY"
 		fi
 		log "retrying $method $path in ${delay}s after $HTTP_STATUS"
@@ -258,4 +255,9 @@ open_lock() {
 	mkdir -p "$dir" || die "cannot create state directory $dir"
 	exec {LOCK_FD}>"$lock_file" || die "cannot open lock file $lock_file"
 	flock -w "$CFG_LOCK_WAIT_SECONDS" "$LOCK_FD" || die "timed out waiting for lock $lock_file"
+}
+
+# Only for operations safe to repeat after a lost response (HTTP 000).
+can_retry_request() {
+	[ "$1" -lt 3 ] && { [ "$HTTP_STATUS" = 000 ] || is_retryable_http; }
 }

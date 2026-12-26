@@ -5,7 +5,8 @@
   "api_base": "https://api.agent37.com",
   "exec_base": "https://sandbox.agent37.app",
   "type": "default",
-  "resources": {"cpu":2,"memory":4,"disk":2},
+  "resources": {"cpu":2,"memory":4,"disk":5},
+  "auto_delete_seconds": null,
   "orb_type_map": {
     "s": {"template":"amp-orb","type":"default","cpu":2,"memory":4,"disk":5},
     "m": {"template":"amp-orb","type":"default","cpu":4,"memory":8,"disk":5},

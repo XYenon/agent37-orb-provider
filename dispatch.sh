@@ -42,6 +42,7 @@ CFG_REGION=''
 CFG_TYPE=''
 CFG_RESOURCES='null'
 CFG_ORB_TYPE_MAP='null'
+CFG_AUTO_DELETE_SECONDS=''
 CFG_MOUNT_PATH=''
 CFG_BOOTSTRAP_LOG=''
 CFG_STATE_DIR=''
@@ -61,7 +62,8 @@ DEFAULT_CONFIG='{
   "template": "amp-orb",
   "region": "us",
   "type": "default",
-  "resources": {"cpu": 2, "memory": 4, "disk": 2},
+  "resources": {"cpu": 2, "memory": 4, "disk": 5},
+  "auto_delete_seconds": null,
   "orb_type_map": null,
   "mount_path": "/home/user/workspace",
   "bootstrap_log": "/home/user/.cache/amp/logs/bootstrap.log",
@@ -112,6 +114,7 @@ load_config() {
 		(.type // ""),
 		(.resources | tojson),
 		(.orb_type_map | tojson),
+		(.auto_delete_seconds // ""),
 		.mount_path,
 		.bootstrap_log,
 		(.state_dir // ""),
@@ -125,7 +128,8 @@ load_config() {
 		(.debug | tostring)
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
 	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE CFG_TEMPLATE CFG_REGION \
-		CFG_TYPE CFG_RESOURCES CFG_ORB_TYPE_MAP CFG_MOUNT_PATH CFG_BOOTSTRAP_LOG CFG_STATE_DIR \
+		CFG_TYPE CFG_RESOURCES CFG_ORB_TYPE_MAP CFG_AUTO_DELETE_SECONDS \
+		CFG_MOUNT_PATH CFG_BOOTSTRAP_LOG CFG_STATE_DIR \
 		CFG_START_TIMEOUT_SECONDS CFG_API_TIMEOUT_SECONDS CFG_EXEC_RETRY_ATTEMPTS \
 		CFG_EXEC_RETRY_MAX_DELAY CFG_BOOTSTRAP_CHECK_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS \
 		CFG_BUDGET_SECONDS CFG_DEBUG <<<"$values"
@@ -331,34 +335,41 @@ wait_deleted() {
 }
 
 create_instance() {
-	local body id
-	body=$(jq -n \
-		--arg template "$template" \
-		--arg name "$ORB_ID" \
-		--arg mount_path "$CFG_MOUNT_PATH" \
-		--arg cache_dirs "$CFG_CACHE_DIRS" \
-		--arg region "$region" \
-		--arg type "$type" \
-		--argjson resources "${resources:-null}" \
-		--arg orb_id "$ORB_ID" '
-			{
-				template: $template,
-				name: $name,
-				metadata: {amp_orb_id: $orb_id},
-				mount_path: $mount_path,
-				env: {ORB_MOUNT_PATH: $mount_path, ORB_CACHE_DIRS: $cache_dirs},
-				auto_sleep: false
-			}
-			+ (if $region != "" then {region: $region} else {} end)
-			+ (if $type != "" then {type: $type} else {} end)
-			+ (if $resources != null then {resources: $resources} else {} end)
-		') || die "failed to build create request"
-	log "creating instance from template $template${ORB_TYPE:+ (orb type $ORB_TYPE)}"
-	retry_request POST "/v1/instances" "$body"
-	id=$(jq -r '.id // empty' <<<"$HTTP_BODY")
-	[ -n "$id" ] || die "create response has no id: $HTTP_BODY"
-	INSTANCE_ID=$id
-	INSTANCE_JSON=$HTTP_BODY
+	local body key='' status attempt=1
+	local boot_template=$template
+	body=$(create_body) || die "failed to build create request"
+	log "creating instance from template $boot_template${ORB_TYPE:+ (orb type $ORB_TYPE)}"
+	# Agent37 answers a repeated key with the instance the first request made, so a
+	# create whose answer was lost or that failed transiently can be sent again without
+	# making a second instance. A key is 1 to 255 letters, digits, hyphens, and
+	# underscores: an ORB_ID outside that gets none, and its create is not retried.
+	if [[ $ORB_ID =~ ^[A-Za-z0-9_-]{1,255}$ ]]; then
+		key="Idempotency-Key: $ORB_ID"
+	fi
+	while :; do
+		check_budget
+		api POST "/v1/instances" "$body" "$key"
+		# find_instance below replaces HTTP_STATUS and HTTP_BODY with its own answer.
+		status=$HTTP_STATUS
+		if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+			INSTANCE_ID=$(jq -r '.id // empty' <<<"$HTTP_BODY")
+			[ -n "$INSTANCE_ID" ] || die "create response has no id: $HTTP_BODY"
+			INSTANCE_JSON=$HTTP_BODY
+			break
+		fi
+		if [ -z "$key" ] || ! can_retry_request "$attempt"; then
+			die "POST /v1/instances failed with $status: $HTTP_BODY"
+		fi
+		# A create can fail after it made an instance, such as one whose container did
+		# not start. Use that instance: asking again would leave two for the same orb.
+		if find_instance; then
+			log "create failed with $status, but instance $INSTANCE_ID now exists; using it"
+			break
+		fi
+		log "retrying create in ${attempt}s after $status"
+		sleep "$attempt"
+		attempt=$((attempt + 1))
+	done
 }
 
 start_instance() {
@@ -461,6 +472,35 @@ EOF
 		printf 'sh /usr/local/lib/agent37-orb-cache/bootstrap-cache.sh %s "$@"\n' "$mount"
 	fi
 	printf ') >> %s 2>&1 || true\n' "$(shell_quote "$CFG_BOOTSTRAP_LOG")"
+}
+
+# Builds the POST /v1/instances body for the template create_instance selected.
+create_body() {
+	jq -n \
+		--arg template "$boot_template" \
+		--arg mount_path "$CFG_MOUNT_PATH" \
+		--arg cache_dirs "$CFG_CACHE_DIRS" \
+		--arg region "$region" \
+		--arg type "$type" \
+		--argjson resources "${resources:-null}" \
+		--argjson auto_delete_seconds "${CFG_AUTO_DELETE_SECONDS:-null}" \
+		--arg orb_id "$ORB_ID" '
+			{
+				template: $template,
+				name: $orb_id,
+				metadata: {amp_orb_id: $orb_id},
+				mount_path: $mount_path,
+				env: {ORB_MOUNT_PATH: $mount_path, ORB_CACHE_DIRS: $cache_dirs},
+				# Only a dispatch decides when an orb runs: it never sleeps on its
+				# own, and a request to one of its URLs does not wake it.
+				auto_sleep: false,
+				auto_wake: false
+			}
+				+ ({region: $region, type: $type, resources: $resources}
+				  | with_entries(select(.value != null and .value != ""))
+				)
+			+ (if $auto_delete_seconds != null then {auto_delete_seconds: $auto_delete_seconds} else {} end)
+		'
 }
 
 bootstrap_command() {
@@ -683,6 +723,9 @@ validate() {
 	require_integer 'exec_retry_max_delay' "$CFG_EXEC_RETRY_MAX_DELAY" 1 60
 	require_integer 'bootstrap_check_timeout_seconds' "$CFG_BOOTSTRAP_CHECK_TIMEOUT_SECONDS" 1 0
 	require_integer 'lock_wait_seconds' "$CFG_LOCK_WAIT_SECONDS" 1 600
+	if [ -n "$CFG_AUTO_DELETE_SECONDS" ]; then
+		require_integer 'auto_delete_seconds' "$CFG_AUTO_DELETE_SECONDS" 3600 31536000
+	fi
 	if [ "$CFG_BUDGET_SECONDS" -gt 300 ]; then
 		log "warning: budget_seconds=$CFG_BUDGET_SECONDS is above the five minutes Amp allows one job"
 	fi

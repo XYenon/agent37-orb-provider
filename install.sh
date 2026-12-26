@@ -886,7 +886,7 @@ gather_instance_config() {
 		fi
 	fi
 	if [ -z "$resources" ] && [ "$resources_given" = 0 ] && [ "$interactive" = 1 ]; then
-		if prompt_value "Default resources CPU:MEMORY:DISK (e.g. 4:8:5)" "2:4:2" resources || [ "$save_defaults" = 1 ]; then
+		if prompt_value "Default resources CPU:MEMORY:DISK (e.g. 4:8:5)" "2:4:5" resources || [ "$save_defaults" = 1 ]; then
 			resources_given=1
 		fi
 	fi
