@@ -26,8 +26,6 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SCRIPT_DIR/common.sh"
 
-CONFIG_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
-
 # Loaded from config.json; empty until load_config() runs.
 CFG_API_KEY=''
 CFG_API_BASE=''
@@ -44,35 +42,13 @@ CFG_DISK_GROW_THRESHOLD_PERCENT=''
 CFG_DISK_GROW_MIN_FREE_GB=''
 CFG_DISK_GROW_DRY_RUN='false'
 
-DEFAULT_CONFIG='{
-  "api_base": "https://api.agent37.com",
-  "exec_base": "https://sandbox.agent37.app",
-  "state_dir": null,
-  "exec_retry_attempts": 10,
-  "exec_retry_max_delay": 8,
-  "api_timeout_seconds": 120,
-  "lock_wait_seconds": 60,
-  "debug": false,
-  "disk_grow": {
-    "enabled": true,
-    "step_gb": 5,
-    "threshold_percent": 90,
-    "min_free_gb": 1,
-    "dry_run": false
-  }
-}'
-
 log_prefix() {
 	printf 'disk-grow'
 }
 
 load_config() {
 	local config values
-	# A null in config.json means "not set": drop the top-level ones so they cannot
-	# override a default with the string "null" further down.
-	config=$(jq -c --argjson defaults "$DEFAULT_CONFIG" \
-		'$defaults * (. | with_entries(select(.value != null)))' "$CONFIG_FILE" 2>/dev/null) ||
-		die "cannot read configuration from $CONFIG_FILE"
+	config=$(read_config)
 	values=$(jq -r '[
 		(.agent37_api_key // ""),
 		.api_base,
@@ -250,14 +226,9 @@ check_instance() (
 )
 
 main() {
-	command -v curl >/dev/null 2>&1 || die 'curl is required'
-	command -v jq >/dev/null 2>&1 || die 'jq is required'
-	command -v flock >/dev/null 2>&1 || die 'flock is required'
+	require_commands curl jq flock
 	load_config
-	case "$CFG_DISK_GROW_ENABLED" in
-	true | false) ;;
-	*) die 'disk_grow.enabled must be true or false' ;;
-	esac
+	require_boolean 'disk_grow.enabled' "$CFG_DISK_GROW_ENABLED"
 	if [ "$CFG_DISK_GROW_ENABLED" = false ]; then
 		debug 'disk autogrow is disabled'
 		return 0

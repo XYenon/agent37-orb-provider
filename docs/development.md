@@ -90,7 +90,7 @@ systemd-analyze --user verify agent37-orb-provider.service \
 ### Installer (`install.sh`)
 - [ ] **Template validation**: Clears old entrypoint overrides and fails if either template lacks a usable build (even with `--no-update-images`).
 - [ ] **Idempotent upgrade**: Interactive runs prompt only for missing values. `--non-interactive` updates only passed flags.
-- [ ] **Uninstall & GC timer**: `-y` removes services, units, and config while reverting linger if the installer enabled it. Enables `snapshot-gc.timer` unless `snapshot_gc.enabled` is `false`.
+- [ ] **Uninstall & GC timer**: `-y` removes services, units, and config while reverting linger if the installer enabled it. Enables `snapshot-gc.timer` unless `snapshots.gc.enabled` is `false`.
 
 ## 5. Live Smoke Test
 

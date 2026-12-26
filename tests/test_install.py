@@ -168,7 +168,7 @@ printf 200""",
     def test_upgrade_disables_snapshot_gc_timer_when_config_disables_it(self):
         self.config.write_text(json.dumps({
             "agent37_api_key": "test-key",
-            "snapshot_gc": {"enabled": False},
+            "snapshots": {"gc": {"enabled": False}},
         }))
         result = self.upgrade()
         self.assertEqual(result.returncode, 0, result.stderr)

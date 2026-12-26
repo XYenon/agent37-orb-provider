@@ -19,8 +19,6 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SCRIPT_DIR/common.sh"
 
-CONFIG_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
-
 # Supplied by `amp orb provider` for every job.
 : "${ORB_OPERATION:=}"
 : "${ORB_ID:=}"
@@ -57,36 +55,6 @@ CFG_BUDGET_SECONDS=''
 CFG_DEBUG='false'
 CFG_CACHE_DIRS=''
 
-DEFAULT_CONFIG='{
-  "api_base": "https://api.agent37.com",
-  "exec_base": "https://sandbox.agent37.app",
-  "template": "amp-orb",
-  "region": "us",
-  "type": "default",
-  "resources": {"cpu": 2, "memory": 4, "disk": 5},
-  "auto_delete_seconds": null,
-  "snapshots": {"enabled": true},
-  "orb_type_map": null,
-  "mount_path": "/home/user/workspace",
-  "bootstrap_log": "/home/user/.cache/amp/logs/bootstrap.log",
-  "cache_dirs": [
-    ".cache", ".npm", ".bun/install/cache", ".local/share/pnpm/store", ".cargo/registry", ".cargo/git",
-    "go/pkg/mod", ".gradle/caches", ".m2/repository", ".nuget/packages", ".yarn/berry/cache", "/tmp", "/nix",
-    ".rustup", ".gradle/wrapper", ".m2/wrapper", ".local/share/NuGet/v3-cache", ".pnpm-store", ".bundle/cache",
-    ".composer/cache", ".pub-cache", ".ivy2/cache", ".sbt/boot", ".conda/pkgs",
-    "/var/cache/apt/archives", "/var/cache/pacman/pkg"
-  ],
-  "state_dir": null,
-  "start_timeout_seconds": 180,
-  "api_timeout_seconds": 120,
-  "exec_retry_attempts": 10,
-  "exec_retry_max_delay": 8,
-  "bootstrap_check_timeout_seconds": 120,
-  "lock_wait_seconds": 60,
-  "budget_seconds": null,
-  "debug": false
-}'
-
 INSTANCE_ID=''
 INSTANCE_JSON=''
 INSTANCES_JSON=''
@@ -102,11 +70,7 @@ log_prefix() {
 
 load_config() {
 	local config values
-	# A null in config.json means "not set": drop the top-level ones so they cannot
-	# override a default with the string "null" further down.
-	config=$(jq -c --argjson defaults "$DEFAULT_CONFIG" \
-		'$defaults * (. | with_entries(select(.value != null)))' "$CONFIG_FILE" 2>/dev/null) ||
-		die "cannot read configuration from $CONFIG_FILE"
+	config=$(read_config)
 	values=$(jq -r '[
 		(.agent37_api_key // ""),
 		.api_base,
@@ -852,15 +816,10 @@ do_delete() {
 }
 
 validate() {
-	command -v curl >/dev/null 2>&1 || die "curl is required"
-	command -v jq >/dev/null 2>&1 || die "jq is required"
-	command -v flock >/dev/null 2>&1 || die "flock is required"
+	require_commands curl jq flock
 	load_config
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
-	case "$CFG_SNAPSHOTS_ENABLED" in
-	true | false) ;;
-	*) die 'snapshots.enabled must be true or false' ;;
-	esac
+	require_boolean 'snapshots.enabled' "$CFG_SNAPSHOTS_ENABLED"
 	if [ "$CFG_SNAPSHOTS_ENABLED" = true ]; then
 		command -v sha256sum >/dev/null 2>&1 || die 'sha256sum is required when snapshots are enabled'
 	fi

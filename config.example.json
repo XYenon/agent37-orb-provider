@@ -7,7 +7,7 @@
   "type": "default",
   "resources": {"cpu":2,"memory":4,"disk":5},
   "auto_delete_seconds": null,
-  "snapshots": {"enabled": true},
+  "snapshots": {"enabled": true, "gc": {"enabled": true, "max_age_hours": 72}},
   "orb_type_map": {
     "s": {"template":"amp-orb","type":"default","cpu":2,"memory":4,"disk":5},
     "m": {"template":"amp-orb","type":"default","cpu":4,"memory":8,"disk":5},
@@ -65,6 +65,5 @@
   "lock_wait_seconds": 60,
   "budget_seconds": null,
   "debug": false,
-  "disk_grow": {"enabled": true, "step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false},
-  "snapshot_gc": {"enabled": true, "max_age_hours": 72}
+  "disk_grow": {"enabled": true, "step_gb": 5, "threshold_percent": 90, "min_free_gb": 1, "dry_run": false}
 }

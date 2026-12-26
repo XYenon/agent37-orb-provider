@@ -1024,7 +1024,7 @@ remove_legacy_cleanup() {
 
 sync_timer() {
 	local timer=$1 section=$2 mode=$3
-	if jq -e --arg section "$section" '.[$section].enabled != false' "$CONFIG_FILE" >/dev/null; then
+	if jq -e --arg section "$section" 'getpath(($section | split(".")) + ["enabled"]) != false' "$CONFIG_FILE" >/dev/null; then
 		if [ "$mode" = enable ]; then
 			systemctl --user enable --now "$timer"
 		else
@@ -1048,7 +1048,7 @@ sync_units() {
 		systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
 	fi
 	sync_timer "$DISK_TIMER" disk_grow "$mode"
-	sync_timer "$SNAPSHOT_GC_TIMER" snapshot_gc "$mode"
+	sync_timer "$SNAPSHOT_GC_TIMER" snapshots.gc "$mode"
 	if [ "$mode" = enable ] && ! systemctl --user is-active --quiet "$SERVICE"; then
 		warn "the provider service is not active; check: systemctl --user status $SERVICE"
 	fi

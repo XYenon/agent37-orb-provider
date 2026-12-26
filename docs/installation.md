@@ -69,7 +69,7 @@ Rerun the install command to upgrade (the old `upgrade` subcommand works as an a
 
 The installer creates missing templates and rebuilds outdated ones by default. Existing instances keep their current revisions. Pass `--no-update-images` only if both `amp-orb` and `amp-orb-arch` already have usable builds.
 
-Upgrading removes the legacy archive cleanup timer and script. Enable [Idle Orb Cleanup](configuration.md#reclaiming-idle-orbs) in Amp to replace archive cleanup. You can also remove `cleanup` from `config.json` and `AMP_M2M_CLIENT_SECRET` from `env`. The installer enables `agent37-orb-provider-snapshot-gc.timer` unless `snapshot_gc.enabled` is `false` (see [snapshot settings](configuration.md#project-snapshots-snapshots-and-snapshot_gc)).
+Upgrading removes the legacy archive cleanup timer and script. Enable [Idle Orb Cleanup](configuration.md#reclaiming-idle-orbs) in Amp to replace archive cleanup. You can also remove `cleanup` from `config.json` and `AMP_M2M_CLIENT_SECRET` from `env`. The installer enables `agent37-orb-provider-snapshot-gc.timer` unless `snapshots.gc.enabled` is `false` (see [snapshot settings](configuration.md#project-snapshots-snapshots)).
 
 ## 3. Verification
 

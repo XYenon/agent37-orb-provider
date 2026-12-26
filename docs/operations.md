@@ -93,7 +93,7 @@ stateDiagram-v2
 | **`System has not been booted with systemd`** | Orbs use `tini` as PID 1. | Start background processes via Amp services (`.amp/services.yaml` or `amp orb service start`). |
 | **Disk autogrow skips an instance** | The instance is `stopped` or lacks `metadata.amp_orb_id`. | Autogrow monitors only running provider-managed orbs. |
 | **New threads rerun `.agents/setup`** | The snapshot was stale, per-member, or unavailable. | Search provider logs for `booting from snapshot template`, `is not available`, `could not look up`, or `failed`. |
-| **Snapshot storage keeps growing** | Revisions stay billed until the template expires and gets deleted. | Check `snapshot-gc.timer`, the service journal, and `snapshot_gc.max_age_hours`. |
+| **Snapshot storage keeps growing** | Revisions stay billed until the template expires and gets deleted. | Check `snapshot-gc.timer`, the service journal, and `snapshots.gc.max_age_hours`. |
 | **Pause logs `could not save snapshot`** | Agent37 rejected the snapshot (for example low balance, cold storage, or transient error). | The pause succeeded. Fix the logged cause so the next snapshot pause succeeds. |
 
 ## 5. Networking & Platform Constraints

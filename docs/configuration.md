@@ -36,15 +36,17 @@ The provider reads `config.json` and `env` from `$XDG_CONFIG_HOME/agent37-orb-pr
   "mount_path": "/home/user/workspace",
   "budget_seconds": null,
   "debug": false,
-  "snapshots": {"enabled": true},
+  "snapshots": {
+    "enabled": true,
+    "gc": {"enabled": true, "max_age_hours": 72}
+  },
   "disk_grow": {
     "enabled": true,
     "step_gb": 5,
     "threshold_percent": 90,
     "min_free_gb": 1,
     "dry_run": false
-  },
-  "snapshot_gc": {"enabled": true, "max_age_hours": 72}
+  }
 }
 ```
 
@@ -98,7 +100,7 @@ The defaults apply when a job lacks `ORB_TYPE` or names a type absent from `orb_
 | `disk_grow.min_free_gb` | `integer` | `1` | Minimum free space (GB) before triggering growth. |
 | `disk_grow.dry_run` | `boolean` | `false` | Log resize decisions without calling the API. |
 
-## Project Snapshots (`snapshots` and `snapshot_gc`)
+## Project Snapshots (`snapshots`)
 
 Pausing an orb with `ORB_SNAPSHOT_ID` saves the filesystem as a private Agent37 template named `amp-snap-*`. New threads with a matching shared snapshot skip `.agents/setup`. The provider falls back to the base template if a snapshot is unavailable.
 
@@ -107,8 +109,8 @@ Shared snapshots expire at most 72 hours after the base image build, and per-mem
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `snapshots.enabled` | `boolean` | `true` | Enable saving and restoring project snapshots. |
-| `snapshot_gc.enabled` | `boolean` | `true` | Enable hourly cleanup of expired snapshot templates. |
-| `snapshot_gc.max_age_hours` | `integer` | `72` | Retention window (`1`–`8760` hours) since last update. |
+| `snapshots.gc.enabled` | `boolean` | `true` | Enable hourly cleanup of expired snapshot templates. |
+| `snapshots.gc.max_age_hours` | `integer` | `72` | Retention window (`1`–`8760` hours) since last update. |
 
 ## Reclaiming Idle Orbs
 
@@ -117,7 +119,7 @@ Agent37 continues billing for a paused orb's disk after a thread is archived.
 - **Recommended**: Enable **Idle Orb Cleanup** in Amp's provider settings (3–30 days of inactivity). Amp warns members and saves Git changes before deleting the orb.
 - **Offline safety net**: Set `auto_delete_seconds` in `config.json` so Agent37 deletes stopped or sleeping instances while the provider host is offline. Unsaved Git changes are lost.
 
-Deleting an orb leaves project snapshot templates in place until `snapshot_gc` removes them.
+Deleting an orb leaves project snapshot templates in place until `snapshots.gc` removes them.
 
 ## Cache Relocation (`cache_dirs`)
 

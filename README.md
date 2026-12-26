@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
 > Run exactly one `amp orb provider` process per provider token. Multiple processes sharing a token cause race conditions and split jobs.
 
 > [!NOTE]
-> Archiving a thread leaves the orb and disk intact. Enable [Idle Orb Cleanup](docs/configuration.md#reclaiming-idle-orbs) in Amp to remove inactive orbs automatically. Snapshot templates incur charges until the hourly timer deletes them; see [snapshot settings](docs/configuration.md#project-snapshots-snapshots-and-snapshot_gc) to change retention or disable snapshots.
+> Archiving a thread leaves the orb and disk intact. Enable [Idle Orb Cleanup](docs/configuration.md#reclaiming-idle-orbs) in Amp to remove inactive orbs automatically. Snapshot templates incur charges until the hourly timer deletes them; see [snapshot settings](docs/configuration.md#project-snapshots-snapshots) to change retention or disable snapshots.
 
 > [!NOTE]
 > Agent37 stores all repositories, runtimes, and persistent disks in Agent37 cloud data centers.

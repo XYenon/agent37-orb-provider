@@ -681,13 +681,13 @@ class SnapshotGcTest(Agent37Case):
         self.assertIn("deleted 2 of 3 expired snapshot template(s)", output)
 
     def test_gc_disabled_skips_api_and_validates_max_age(self):
-        self.set_config(snapshot_gc={"enabled": False}, debug=True)
+        self.set_config(snapshots={"gc": {"enabled": False}}, debug=True)
         output = self.run_script("snapshot-gc.sh")
         self.assertIn("snapshot cleanup is disabled", output)
         self.assertEqual(self.template_list_calls, 0)
-        self.set_config(snapshot_gc={"enabled": True, "max_age_hours": 0})
+        self.set_config(snapshots={"gc": {"enabled": True, "max_age_hours": 0}})
         output = self.run_script("snapshot-gc.sh", success=False)
-        self.assertIn("snapshot_gc.max_age_hours must be at least 1", output)
+        self.assertIn("snapshots.gc.max_age_hours must be at least 1", output)
         self.assertEqual(self.template_list_calls, 0)
 
 

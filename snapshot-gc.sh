@@ -21,31 +21,13 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=common.sh
 . "$SCRIPT_DIR/common.sh"
 
-CONFIG_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
-
-DEFAULT_CONFIG='{
-  "api_base": "https://api.agent37.com",
-  "state_dir": null,
-  "api_timeout_seconds": 120,
-  "lock_wait_seconds": 60,
-  "debug": false,
-  "snapshot_gc": {
-    "enabled": true,
-    "max_age_hours": 72
-  }
-}'
-
 log_prefix() {
 	printf 'snapshot-gc'
 }
 
 load_config() {
 	local config values
-	# A null in config.json means "not set": drop the top-level ones so they cannot
-	# override a default with the string "null" further down.
-	config=$(jq -c --argjson defaults "$DEFAULT_CONFIG" \
-		'$defaults * (. | with_entries(select(.value != null)))' "$CONFIG_FILE" 2>/dev/null) ||
-		die "cannot read configuration from $CONFIG_FILE"
+	config=$(read_config)
 	values=$(jq -r '[
 		(.agent37_api_key // ""),
 		.api_base,
@@ -53,8 +35,8 @@ load_config() {
 		.api_timeout_seconds,
 		.lock_wait_seconds,
 		.debug,
-		.snapshot_gc.enabled,
-		.snapshot_gc.max_age_hours
+		.snapshots.gc.enabled,
+		.snapshots.gc.max_age_hours
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
 	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_STATE_DIR \
 		CFG_API_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS CFG_DEBUG CFG_SNAPSHOT_GC_ENABLED \
@@ -80,20 +62,15 @@ delete_snapshot_template() {
 }
 
 main() {
-	command -v curl >/dev/null 2>&1 || die 'curl is required'
-	command -v jq >/dev/null 2>&1 || die 'jq is required'
-	command -v flock >/dev/null 2>&1 || die 'flock is required'
+	require_commands curl jq flock
 	load_config
-	case "$CFG_SNAPSHOT_GC_ENABLED" in
-	true | false) ;;
-	*) die 'snapshot_gc.enabled must be true or false' ;;
-	esac
+	require_boolean 'snapshots.gc.enabled' "$CFG_SNAPSHOT_GC_ENABLED"
 	if [ "$CFG_SNAPSHOT_GC_ENABLED" = false ]; then
 		debug 'snapshot cleanup is disabled'
 		return 0
 	fi
 	[ -n "$CFG_API_KEY" ] || die "agent37_api_key is missing from $CONFIG_FILE"
-	require_integer 'snapshot_gc.max_age_hours' "$CFG_SNAPSHOT_GC_MAX_AGE_HOURS" 1 8760
+	require_integer 'snapshots.gc.max_age_hours' "$CFG_SNAPSHOT_GC_MAX_AGE_HOURS" 1 8760
 	require_integer 'api_timeout_seconds' "$CFG_API_TIMEOUT_SECONDS" 1 600
 	require_integer 'lock_wait_seconds' "$CFG_LOCK_WAIT_SECONDS" 1 600
 
