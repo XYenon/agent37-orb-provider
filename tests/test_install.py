@@ -145,6 +145,43 @@ printf 200""",
                 self.assertIn("--user disable --now agent37-orb-provider-cleanup.timer", calls)
                 self.assertIn("--user stop agent37-orb-provider-cleanup.service", calls)
 
+    def test_install_and_uninstall_manage_the_snapshot_gc_timer(self):
+        result = self.upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.units / "agent37-orb-provider-snapshot-gc.service").exists())
+        self.assertTrue((self.units / "agent37-orb-provider-snapshot-gc.timer").exists())
+        self.assertTrue((self.data / "agent37-orb-provider/snapshot-gc.sh").exists())
+        self.assertIn("--user enable agent37-orb-provider-snapshot-gc.timer",
+                      self.systemctl_log.read_text().splitlines())
+        self.assertIn("--user restart agent37-orb-provider-snapshot-gc.timer",
+                      self.systemctl_log.read_text().splitlines())
+
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.units / "agent37-orb-provider-snapshot-gc.service").exists())
+        self.assertFalse((self.units / "agent37-orb-provider-snapshot-gc.timer").exists())
+        self.assertFalse((self.data / "agent37-orb-provider/snapshot-gc.sh").exists())
+        self.assertIn("--user disable --now agent37-orb-provider.service "
+                      "agent37-orb-provider-disk-grow.timer agent37-orb-provider-snapshot-gc.timer",
+                      self.systemctl_log.read_text().splitlines())
+
+    def test_upgrade_disables_snapshot_gc_timer_when_config_disables_it(self):
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "snapshot_gc": {"enabled": False},
+        }))
+        result = self.upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--user disable --now agent37-orb-provider-snapshot-gc.timer",
+                      self.systemctl_log.read_text().splitlines())
+
+    def test_fresh_install_enables_snapshot_gc_timer(self):
+        (self.units / SERVICE).unlink()
+        result = self.upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--user enable --now agent37-orb-provider-snapshot-gc.timer",
+                      self.systemctl_log.read_text().splitlines())
+
     def test_legacy_cleanup_wants_symlink_alone_is_detected(self):
         (self.units / SERVICE).unlink()
         shutil.rmtree(self.config.parent)

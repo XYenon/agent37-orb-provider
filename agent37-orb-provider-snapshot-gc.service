@@ -1,0 +1,8 @@
+[Unit]
+Description=Delete expired Agent37 orb snapshot templates
+
+[Service]
+Type=oneshot
+ExecStart=%D/agent37-orb-provider/snapshot-gc.sh
+TimeoutStartSec=5min
+NoNewPrivileges=yes

@@ -1,0 +1,11 @@
+[Unit]
+Description=Delete expired Agent37 orb snapshot templates every hour
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+AccuracySec=1min
+Unit=agent37-orb-provider-snapshot-gc.service
+
+[Install]
+WantedBy=timers.target

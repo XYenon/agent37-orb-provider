@@ -31,8 +31,10 @@ SERVICE=agent37-orb-provider.service
 DISK_SERVICE=agent37-orb-provider-disk-grow.service
 DISK_TIMER=agent37-orb-provider-disk-grow.timer
 IMAGE_FILES=(bootstrap-cache.sh orb-entrypoint.sh hooks/post-image-update.sh hooks/post-restart.sh)
-UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER")
-SCRIPTS=(common.sh dispatch.sh disk-grow.sh)
+SNAPSHOT_GC_SERVICE=agent37-orb-provider-snapshot-gc.service
+SNAPSHOT_GC_TIMER=agent37-orb-provider-snapshot-gc.timer
+UNITS=("$SERVICE" "$DISK_SERVICE" "$DISK_TIMER" "$SNAPSHOT_GC_SERVICE" "$SNAPSHOT_GC_TIMER")
+SCRIPTS=(common.sh dispatch.sh disk-grow.sh snapshot-gc.sh)
 # Earlier releases ran an hourly archive cleanup of their own. Amp's Idle Orb Cleanup
 # replaces it, so an install or an uninstall removes what is left of it.
 LEGACY_CLEANUP_TIMER=agent37-orb-provider-cleanup.timer
@@ -1046,6 +1048,7 @@ sync_units() {
 		systemctl --user try-restart "$SERVICE" 2>/dev/null || warn "could not restart $SERVICE"
 	fi
 	sync_timer "$DISK_TIMER" disk_grow "$mode"
+	sync_timer "$SNAPSHOT_GC_TIMER" snapshot_gc "$mode"
 	if [ "$mode" = enable ] && ! systemctl --user is-active --quiet "$SERVICE"; then
 		warn "the provider service is not active; check: systemctl --user status $SERVICE"
 	fi
@@ -1109,7 +1112,8 @@ do_uninstall() {
 		[ -e "$TMP_STATE_DIR" ] || [ -e "$TMP_DISK_STATE_DIR" ] ||
 		legacy_cleanup_present ||
 		[ -e "$UNIT_DIR/default.target.wants/$SERVICE" ] ||
-		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ]; then
+		[ -e "$UNIT_DIR/timers.target.wants/$DISK_TIMER" ] ||
+		[ -e "$UNIT_DIR/timers.target.wants/$SNAPSHOT_GC_TIMER" ]; then
 		any=1
 	fi
 	for unit in "${UNITS[@]}"; do
@@ -1139,8 +1143,8 @@ do_uninstall() {
 	linger=$(read_state_linger)
 	[ "$linger" = 1 ] || linger=0
 	if command -v systemctl >/dev/null 2>&1; then
-		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" 2>/dev/null || true
-		systemctl --user stop "$DISK_SERVICE" 2>/dev/null || true
+		systemctl --user disable --now "$SERVICE" "$DISK_TIMER" "$SNAPSHOT_GC_TIMER" 2>/dev/null || true
+		systemctl --user stop "$DISK_SERVICE" "$SNAPSHOT_GC_SERVICE" 2>/dev/null || true
 		systemctl --user reset-failed "${UNITS[@]}" "$LEGACY_CLEANUP_TIMER" "$LEGACY_CLEANUP_SERVICE" 2>/dev/null || true
 	else
 		warn "systemctl is not available; skipping service shutdown"
@@ -1148,7 +1152,8 @@ do_uninstall() {
 	remove_legacy_cleanup
 	for unit in "${UNITS[@]}"; do rm -f "$UNIT_DIR/$unit"; done
 	rm -f "$UNIT_DIR/default.target.wants/$SERVICE" \
-		"$UNIT_DIR/timers.target.wants/$DISK_TIMER"
+		"$UNIT_DIR/timers.target.wants/$DISK_TIMER" \
+		"$UNIT_DIR/timers.target.wants/$SNAPSHOT_GC_TIMER"
 	if command -v systemctl >/dev/null 2>&1; then
 		systemctl --user daemon-reload 2>/dev/null || warn "could not reload the systemd user manager"
 	fi

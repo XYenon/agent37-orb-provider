@@ -52,6 +52,7 @@ class Agent37Case(unittest.TestCase):
         self.pending_sizes = []
         self.transitions = []
         self.templates = {"amp-orb": {"name": "amp-orb"}}
+        self.template_list_calls = 0
         self.template_get_replies = {}
         self.template_deletes = []
         self.snapshots = []
@@ -91,6 +92,9 @@ class Agent37Case(unittest.TestCase):
                     if test.resizes and test.pending_sizes:
                         test.instance["resources"]["disk"] = test.pending_sizes.pop(0)
                     return self.reply(200, test.instance) if test.instance else self.reply(404, {})
+                if self.path == "/v1/templates":
+                    test.template_list_calls += 1
+                    return self.reply(200, {"data": list(test.templates.values())})
                 if self.path.startswith("/v1/templates/"):
                     name = unquote(self.path.removeprefix("/v1/templates/"))
                     if replies := test.template_get_replies.get(name):
@@ -645,6 +649,46 @@ class DispatchTest(Agent37Case):
         self.set_config(snapshots={"enabled": "yes"})
         output = self.spawn(success=False)
         self.assertIn("snapshots.enabled must be true or false", output)
+
+
+class SnapshotGcTest(Agent37Case):
+    def test_gc_deletes_only_expired_amp_snapshot_templates(self):
+        now = int(time.time())
+        templates = [
+            {"name": "amp-snap-old", "scope": "workspace", "description": "Amp snapshot old",
+             "created": now - 100 * 3600, "updated": now - 73 * 3600},
+            {"name": "amp-snap-created-old", "scope": "workspace",
+             "description": "Amp snapshot old2", "created": now - 73 * 3600, "updated": None},
+            {"name": "amp-snap-recent", "scope": "workspace", "description": "Amp snapshot new",
+             "created": now - 100 * 3600, "updated": now - 3600},
+            {"name": "amp-snap-race", "scope": "workspace", "description": "Amp snapshot race",
+             "created": now - 100 * 3600, "updated": now - 100 * 3600},
+            {"name": "amp-snap-wrong-description", "scope": "workspace", "description": "other",
+             "created": now - 100 * 3600, "updated": now - 100 * 3600},
+            {"name": "other-expired", "scope": "workspace", "description": "Amp snapshot other",
+             "created": now - 100 * 3600, "updated": now - 100 * 3600},
+            {"name": "amp-snap-system", "scope": "system", "description": "Amp snapshot sys",
+             "created": now - 100 * 3600, "updated": now - 100 * 3600},
+            {"name": "amp-snap-no-time", "scope": "workspace", "description": "Amp snapshot notime",
+             "created": None, "updated": None},
+        ]
+        self.templates = {entry["name"]: entry for entry in templates}
+        refreshed = dict(self.templates["amp-snap-race"], updated=now - 3600)
+        self.template_get_replies["amp-snap-race"] = [(200, refreshed)]
+        output = self.run_script("snapshot-gc.sh")
+        self.assertEqual(sorted(self.template_deletes),
+                         ["amp-snap-created-old", "amp-snap-old"])
+        self.assertIn("deleted 2 of 3 expired snapshot template(s)", output)
+
+    def test_gc_disabled_skips_api_and_validates_max_age(self):
+        self.set_config(snapshot_gc={"enabled": False}, debug=True)
+        output = self.run_script("snapshot-gc.sh")
+        self.assertIn("snapshot cleanup is disabled", output)
+        self.assertEqual(self.template_list_calls, 0)
+        self.set_config(snapshot_gc={"enabled": True, "max_age_hours": 0})
+        output = self.run_script("snapshot-gc.sh", success=False)
+        self.assertIn("snapshot_gc.max_age_hours must be at least 1", output)
+        self.assertEqual(self.template_list_calls, 0)
 
 
 class DiskGrowTest(Agent37Case):
