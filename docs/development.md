@@ -23,8 +23,11 @@ This guide is for contributors and developers modifying, testing, and debugging 
 | :--- | :--- |
 | **`common.sh`** | Shared Agent37 REST API client, HTTP retry handler, error classification, logging formatter, and budget calculation. Sourced by `dispatch.sh` and `disk-grow.sh`. |
 | **`dispatch.sh`** | Core Amp dispatch contract handler. Receives `ORB_OPERATION` (`spawn`, `pause`, `delete`) and orchestrates instance creation, transitions, and bootstrap execution. |
+| **`bootstrap-cache.sh`** | Runs inside the orb before bootstrap and from the baked image entrypoint. Relocates configured cache directories from the OS layer onto `mount_path` and leaves symlinks behind. |
+| **`orb-entrypoint.sh`** | Runs under `tini`, relocates caches, starts `~/.agent37/hooks` in the background, and supervises `sleep infinity`. |
+| **`hooks/*.sh`** | Default comments-only `post-image-update.sh` and `post-restart.sh` seeded into new instances. |
 | **`disk-grow.sh`** | Automated background disk expansion routine. Inspects running orbs, queries `df`, and resizes storage incrementally. |
-| **`install.sh`** | Turnkey interactive and headless installer, template verifier/patcher, Amp CLI bootstrap, and systemd user unit manager. |
+| **`install.sh`** | Turnkey interactive and headless installer, template image builder/verifier, Amp CLI bootstrap, and systemd user unit manager. |
 | **`config.example.json`** | Reference configuration with complete 16-shape matrix and default values. |
 | **`env.example`** | Reference environment file containing `AMP_ORB_PROVIDER_TOKEN`. |
 | **`*.service` / `*.timer`** | Production systemd user units configured with XDG directory specifiers. |
@@ -36,15 +39,16 @@ This guide is for contributors and developers modifying, testing, and debugging 
 All scripts must pass strict linting and formatting before submitting changes:
 
 ```bash
-# 1. Bash syntax check
-bash -n common.sh dispatch.sh disk-grow.sh install.sh
+# 1. Syntax check
+bash -n common.sh dispatch.sh disk-grow.sh cleanup.sh install.sh hooks/*.sh
+sh -n bootstrap-cache.sh orb-entrypoint.sh
 
 # 2. ShellCheck with external source resolution (-x allows following sourced files)
-shellcheck -x common.sh dispatch.sh disk-grow.sh install.sh
+shellcheck -x common.sh dispatch.sh disk-grow.sh cleanup.sh install.sh bootstrap-cache.sh orb-entrypoint.sh hooks/*.sh
 
 # 3. Code formatting with shfmt
 # (Ensure shfmt is installed: nix shell nixpkgs#shfmt --command shfmt -d common.sh ...)
-shfmt -d common.sh dispatch.sh disk-grow.sh install.sh
+shfmt -d common.sh dispatch.sh disk-grow.sh cleanup.sh install.sh bootstrap-cache.sh orb-entrypoint.sh hooks/*.sh
 
 # 4. Verify systemd user units syntax
 systemd-analyze --user verify agent37-orb-provider.service agent37-orb-provider-disk-grow.service agent37-orb-provider-disk-grow.timer
@@ -67,6 +71,20 @@ When modifying provider logic, verify against the following test scenarios:
 - [ ] **Wall-Clock Budget Depletion**: API repeatedly returns 409 &rarr; aborts cleanly when `budget_seconds` (270s) expires; curl timeouts are dynamically clamped.
 - [ ] **Sensitive Data Scrubbing**: With `"debug": true`, API requests are logged without leaking API keys, `ORB_TOKEN`, or Bearer headers.
 
+### Derived Images and Boot Hooks (`orb-entrypoint.sh`)
+- [ ] Install and upgrade create missing templates and reuse unchanged builds. Cloud builds pin both bases by digest and include the cache script, entrypoint and hooks. Changing `cache_dirs` alone skips the build. A failed rebuild can reuse an existing valid template.
+- [ ] The image runs `tini` as PID 1 and unlocks `user` for SSH. After cache relocation, the entrypoint runs `post-image-update.sh` on image changes and `post-restart.sh` on every boot in the background.
+- [ ] On spawn, `dispatch.sh` writes the current `cache_dirs` list to the mount and runs the script from the image. An empty list clears the saved list and skips migration. Bootstrap still starts if the image lacks the script.
+
+### Cache Relocation (`bootstrap-cache.sh`)
+- [ ] The script copies missing files into `<mount_path>/.orb-cache` before replacing home cache directories with symlinks. A retry after a failed copy preserves the original files and skips files already on the mount.
+- [ ] **Absolute Paths**: Absolute paths such as `/nix` merge missing entries into the mounted copy and preserve existing content; `/tmp` is recreated with mode `1777` on the mount.
+- [ ] **Privileges and Mounts**: Absolute paths use passwordless `sudo` when the parent is not writable; mount points and failed operations are skipped without failing bootstrap.
+- [ ] **Idempotence**: Repeated spawns keep existing target content and leave valid symlinks unchanged.
+- [ ] The script keeps existing symlinks even when they point outside the mount.
+- [ ] **Edge Cases**: Missing mount paths, non-directory paths, and nested entries are skipped safely without failing bootstrap.
+- [ ] **Configuration**: `cache_dirs: []` disables relocation; `.`/`..` components and empty components are rejected.
+
 ### Disk Autogrow (`disk-grow.sh`)
 - [ ] **Metadata Filtering**: Non-provider instances or instances without `metadata.amp_orb_id` are strictly ignored.
 - [ ] **Template Filtering**: Only instances matching the active `template` or entries in `orb_type_map` are monitored.
@@ -76,7 +94,7 @@ When modifying provider logic, verify against the following test scenarios:
 - [ ] **Dry Run Mode**: `"disk_grow": {"dry_run": true}` logs decisions without invoking the resize endpoint.
 
 ### Installer (`install.sh`)
-- [ ] **Template Validation**: Automatically creates missing templates; patches official `amp-orb` missing the `sleep infinity` entrypoint.
+- [ ] **Template Validation**: The installer clears old entrypoint overrides and stops if either template lacks a usable build, even with `--no-update-images`.
 - [ ] **Idempotent Upgrade**: On an existing installation, `./install.sh install` asks only for missing setup values. A second run skips the completed prompts. With `--non-interactive`, explicit configuration options update their settings and omitted options keep their saved values.
 - [ ] **Graceful Uninstall**: `./install.sh uninstall -y` stops services, removes units and configurations, and disables user linger if originally enabled.
 

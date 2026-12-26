@@ -6,7 +6,7 @@
 
 Run [Amp](https://ampcode.com) self-hosted orbs seamlessly on [Agent37](https://www.agent37.com) cloud sandboxes.
 
-`dispatch.sh` implements Amp's self-hosted orb provider contract on top of Agent37's Sandbox REST API. It gives you flexible compute shapes (containers and VMs), custom OS images, automatic disk resizing, and state persistence with minimal operational overhead.
+`dispatch.sh` implements Amp's self-hosted orb provider contract on top of Agent37's Sandbox REST API. It gives you flexible compute shapes (containers and VMs), official and Arch Linux orb images, automatic disk resizing, and state persistence with minimal operational overhead.
 
 ---
 
@@ -54,11 +54,12 @@ flowchart LR
 
 ## Key Features
 
-- **Zero Heavy Runtimes**: Pure Bash, `curl`, `jq`, and `flock`. Communicates directly with the Agent37 Sandbox REST API without requiring external SDKs or heavy daemon dependencies.
+- **Zero Heavy Runtimes**: Pure Bash, `curl`, `jq`, `tar`, and `flock`. Communicates directly with the Agent37 Sandbox REST API without requiring external SDKs or heavy daemon dependencies.
 - **Pre-Configured Sizing Matrix**: Out-of-the-box support for 16 orb shapes (Official Debian-based or Arch Linux × Container or Full VM × S / M / L / XL).
 - **Automated Disk Growth**: Background systemd timer polls disk utilization on active orbs via `df` and calls Agent37's resize API before disks run out of space.
+- **Derived Orb Images with Boot Hooks**: The installer uses Agent37 cloud builds for both `amp-orb` and `amp-orb-arch`. Both images include cache relocation and `~/.agent37/hooks` (`post-image-update.sh` and `post-restart.sh`). On boot and spawn, the cache script links tool caches, `/tmp`, and `/nix` to the mounted disk so they count toward disk autogrow and stay off Agent37's 10 GB OS layer.
 - **Fail-Safe Resilience**: Unified wall-clock execution budget (270s) prevents runaway jobs. Automatically retries transient HTTP 409 (`try_again`), 429 rate limits, and safely wakes cold-storage instances.
-- **Turnkey Deployment**: Single-command interactive installer, automated template verification/patching, and full systemd user units with `loginctl linger` persistence across reboots.
+- **Turnkey Deployment**: Single-command interactive installer, automated template building and verification, and full systemd user units with `loginctl linger` persistence across reboots.
 
 ---
 
@@ -83,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
 The installer will:
 1. Ensure the `amp` CLI is installed (installs to `~/.local/bin/amp` if missing).
 2. Interactively prompt for credentials, image preference, region, and default resources.
-3. Automatically verify or register the required workspace template on Agent37.
+3. Build or refresh `amp-orb` and `amp-orb-arch` on Agent37 and stop if either template is unusable.
 4. Install systemd user services and enable persistent user lingering.
 
 ### Unattended / Non-Interactive Install
@@ -108,7 +109,7 @@ Find the documentation tailored to your needs:
 
 | Guide | Target Audience | Key Questions Answered |
 | :--- | :--- | :--- |
-| 📖 **[Installation Guide](docs/installation.md)** | **DevOps / Sysadmins** | How to install via CLI flags? How to verify systemd status? How to manually set up templates and services without the script? How to uninstall? |
+| 📖 **[Installation Guide](docs/installation.md)** | **DevOps / Sysadmins** | How to install via CLI flags? How to verify systemd status? How to manually set up services without the script? How to uninstall? |
 | ⚙️ **[Configuration Reference](docs/configuration.md)** | **Administrators / Architects** | How to customize `config.json`? How to map custom CPU/RAM/Disk orb types? How does disk autogrow work? How to choose regions and VM vs default container? |
 | 🛠️ **[Operations & Troubleshooting](docs/operations.md)** | **SREs / Operators** | How to inspect instances and bootstrap logs? How are states (`waking`, `stopping`, `failed`) handled? How to debug HTTP 409, 402, and timeout issues? |
 | 💻 **[Development Guide](docs/development.md)** | **Contributors / Developers** | How is the project structured? What design choices govern idempotency and timeouts? How to run static checks and smoke tests? |
