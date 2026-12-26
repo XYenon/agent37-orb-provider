@@ -64,6 +64,8 @@ type_given=0
 resources_given=0
 disk_grow=1
 disk_grow_given=0
+snapshots=1
+snapshots_given=0
 config_updated=0
 update_images=1
 update_images_given=0
@@ -116,6 +118,8 @@ Install options:
   --resources SHAPE      Default CPU:MEMORY:DISK, e.g. 4:8:5
   --disk-grow            Grow orb disks automatically (default)
   --no-disk-grow         Do not grow orb disks automatically
+  --snapshots            Save and restore project snapshots (default)
+  --no-snapshots         Do not save or restore project snapshots
   --update-images        Update amp-orb and amp-orb-arch templates to the latest digest (default)
   --no-update-images     Do not update Agent37 template images
   --no-install-amp       Do not install the Amp CLI when it is missing (default: install)
@@ -179,6 +183,13 @@ while [ $# -gt 0 ]; do
 		disk_grow=1
 		if [ "$1" = --no-disk-grow ]; then disk_grow=0; fi
 		disk_grow_given=1
+		config_option_seen=1
+		shift
+		;;
+	--snapshots | --no-snapshots)
+		snapshots=1
+		if [ "$1" = --no-snapshots ]; then snapshots=0; fi
+		snapshots_given=1
 		config_option_seen=1
 		shift
 		;;
@@ -817,9 +828,10 @@ load_existing_config() {
 	local interactive=$1
 	local -a saved
 	mapfile -t saved < <(jq -r '[.agent37_api_key, .template, .region, .type,
-		(.resources | if . == null then null else tojson end), .disk_grow.enabled]
+		(.resources | if . == null then null else tojson end), .disk_grow.enabled,
+		.snapshots.enabled]
 		| .[] | if . == null then "" else . end' "$CONFIG_FILE")
-	[ "${#saved[@]}" = 6 ] || die "cannot read configuration from $CONFIG_FILE"
+	[ "${#saved[@]}" = 7 ] || die "cannot read configuration from $CONFIG_FILE"
 	api_key=${api_key:-${saved[0]}}
 	if [ -z "$image" ]; then
 		template=${saved[1]}
@@ -833,10 +845,11 @@ load_existing_config() {
 	type=${type:-${saved[3]}}
 	resources=${resources:-${saved[4]}}
 	disk_configured=${saved[5]}
+	snapshots_configured=${saved[6]}
 }
 
 gather_config() {
-	local interactive=$1 existing=$2 missing='' disk_configured=''
+	local interactive=$1 existing=$2 missing='' disk_configured='' snapshots_configured=''
 	if [ "$existing" = 1 ]; then load_existing_config "$interactive"; fi
 	if [ -z "$token" ] && { [ "$existing" = 0 ] || ! env_value_present AMP_ORB_PROVIDER_TOKEN; }; then
 		if [ "$interactive" = 1 ]; then
@@ -855,14 +868,14 @@ gather_config() {
 	if [ -n "$missing" ]; then
 		die "missing required configuration:$missing; pass --token/--api-key or run interactively"
 	fi
-	gather_instance_config "$interactive" "$existing" "$disk_configured"
+	gather_instance_config "$interactive" "$existing" "$disk_configured" "$snapshots_configured"
 	if [ -n "$token" ]; then require_no_whitespace 'Amp provider token' "$token"; fi
 	require_no_whitespace 'Agent37 API key' "$api_key"
 	validate_instance_config
 }
 
 gather_instance_config() {
-	local interactive=$1 save_defaults=$2 disk_configured=$3
+	local interactive=$1 save_defaults=$2 disk_configured=$3 snapshots_configured=$4
 	if [ -z "$template" ]; then
 		if [ -z "$image" ] && [ "$interactive" = 1 ]; then
 			prompt_value "Amp orb image (official/arch)" "official" image || true
@@ -895,6 +908,11 @@ gather_instance_config() {
 	if [ "$disk_grow_given" = 0 ] && [ -z "$disk_configured" ] && [ "$interactive" = 1 ]; then
 		if prompt_yes_no "Grow orb disks automatically? (y/n)" "Y" disk_grow || [ "$save_defaults" = 1 ]; then
 			disk_grow_given=1
+		fi
+	fi
+	if [ "$snapshots_given" = 0 ] && [ -z "$snapshots_configured" ] && [ "$interactive" = 1 ]; then
+		if prompt_yes_no "Enable project snapshots? (y/n)" "Y" snapshots || [ "$save_defaults" = 1 ]; then
+			snapshots_given=1
 		fi
 	fi
 }
@@ -936,7 +954,9 @@ write_config() {
 		--argjson type_given "$type_given" \
 		--argjson resources_given "$resources_given" \
 		--argjson disk_grow "$disk_grow" \
-		--argjson disk_grow_given "$disk_grow_given" '
+		--argjson disk_grow_given "$disk_grow_given" \
+		--argjson snapshots "$snapshots" \
+		--argjson snapshots_given "$snapshots_given" '
 			(.[0] // {}) as $existing
 			| ($existing + {agent37_api_key: $api_key}
 			   + (if $write_template == 1 then {template: $template} else {} end)
@@ -944,6 +964,7 @@ write_config() {
 			   + (if $type_given == 1 then {type: $type} else {} end)
 			   + (if $resources_given == 1 then {resources: $resources} else {} end))
 			* (if $disk_grow_given == 1 then {disk_grow: {enabled: ($disk_grow == 1)}} else {} end)
+			* (if $snapshots_given == 1 then {snapshots: {enabled: ($snapshots == 1)}} else {} end)
 		' "$@" </dev/null >"$tmp" ||
 		die "cannot build config.json"
 	if [ "$#" = 0 ] || ! cmp -s <(jq -cS . "$CONFIG_FILE") <(jq -cS . "$tmp"); then

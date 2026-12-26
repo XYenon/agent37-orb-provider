@@ -182,6 +182,24 @@ printf 200""",
         self.assertIn("--user enable --now agent37-orb-provider-snapshot-gc.timer",
                       self.systemctl_log.read_text().splitlines())
 
+    def test_snapshots_option_updates_enabled_and_preserves_gc(self):
+        self.config.write_text(json.dumps({
+            "agent37_api_key": "test-key",
+            "snapshots": {"gc": {"enabled": False, "max_age_hours": 24}},
+        }))
+        result = self.upgrade("--no-snapshots")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.config.read_text()), {
+            "agent37_api_key": "test-key",
+            "snapshots": {"enabled": False, "gc": {"enabled": False, "max_age_hours": 24}},
+        })
+        result = self.upgrade("--snapshots")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.config.read_text()), {
+            "agent37_api_key": "test-key",
+            "snapshots": {"enabled": True, "gc": {"enabled": False, "max_age_hours": 24}},
+        })
+
     def test_legacy_cleanup_wants_symlink_alone_is_detected(self):
         (self.units / SERVICE).unlink()
         shutil.rmtree(self.config.parent)

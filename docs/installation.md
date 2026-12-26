@@ -55,6 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/XYenon/agent37-orb-provider/main/in
 | `--type TYPE` | `default` | Default type: `default`, `performance`, or `vm` |
 | `--resources SHAPE` | `2:4:5` | Default `CPU:Memory:Disk` (for example `4:8:5`) |
 | `--disk-grow` / `--no-disk-grow` | Enabled | Toggle the disk autogrow timer |
+| `--snapshots` / `--no-snapshots` | Enabled | Toggle saving and restoring project snapshots |
 | `--update-images` / `--no-update-images` | Enabled | Toggle rebuilding Agent37 templates |
 | `--no-install-amp` | — | Skip installing the Amp CLI if missing |
 | `--non-interactive` | — | Fail immediately if required values are missing |
