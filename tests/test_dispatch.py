@@ -42,6 +42,7 @@ class Agent37Case(unittest.TestCase):
         # Returns (exit_code, stdout, stderr) for an exec the test runs itself.
         self.exec_reply = None
         self.resizes = []
+        self.transitions = []
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -90,6 +91,7 @@ class Agent37Case(unittest.TestCase):
                     return self.reply(201, test.instance)
                 if self.path.endswith(("/start", "/restart", "/stop")):
                     action = self.path.rsplit("/", 1)[-1]
+                    test.transitions.append(action)
                     test.instance["status"] = "stopped" if action == "stop" else "running"
                     return self.reply(200, {})
                 if self.path.endswith("/exec"):
@@ -342,6 +344,17 @@ class DispatchTest(Agent37Case):
         self.spawn()
         self.assertEqual((self.base / ".cache/amp/logs/bootstrap.log").read_text(),
                          "fake amp orb bootstrap\n")
+
+    def test_spawn_discards_sleep_checkpoint_but_starts_stopped_instance(self):
+        for listed, actual, expected in [("sleeping", "sleeping", "restart"),
+                                         ("waking", "running", "restart"),
+                                         ("waking", "stopped", "start")]:
+            with self.subTest(listed=listed, actual=actual):
+                self.list_status = listed
+                self.instance["status"] = actual
+                self.transitions.clear()
+                self.spawn()
+                self.assertEqual(self.transitions, [expected])
 
 class DiskGrowTest(Agent37Case):
     def test_disk_grow_checks_running_state_before_exec(self):

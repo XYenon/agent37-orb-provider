@@ -382,8 +382,7 @@ stop_instance() {
 				return 0
 			fi
 			# A sleeper parked in cold storage cannot be stopped: Agent37 answers 400
-			# and only start or delete gets it back. Say so separately, so callers can
-			# start it (which boots fresh) instead of failing the job.
+			# and pause can leave it parked until the next restart.
 			if [ "$status" = "sleeping" ]; then
 				log "instance $id is parked in cold storage; it cannot be stopped"
 				return 2
@@ -547,18 +546,6 @@ acquire_lock() {
 	open_lock "$(orb_lock_path "$ORB_ID")"
 }
 
-# Stop an instance so the next start boots fresh. A sleeper parked in cold storage
-# cannot be stopped, and starting it boots fresh anyway, so that counts as done.
-stop_for_clean_boot() {
-	local id=$1 rc=0
-	stop_instance "$id" || rc=$?
-	case "$rc" in
-	0) wait_stopped "$id" ;;
-	2) log "instance $id stays parked; the start below boots it fresh" ;;
-	*) die "failed to stop instance $id" ;;
-	esac
-}
-
 do_spawn() {
 	local status instance_template instance_mount instance_region
 	if [ -n "$ORB_IMAGE" ]; then
@@ -595,24 +582,23 @@ do_spawn() {
 		stopped)
 			start_instance "$INSTANCE_ID"
 			;;
-		sleeping)
-			log "instance $INSTANCE_ID is sleeping; stopping it for a clean boot"
-			stop_for_clean_boot "$INSTANCE_ID"
-			start_instance "$INSTANCE_ID"
-			;;
 		stopping)
 			log "instance $INSTANCE_ID is stopping; waiting before start"
 			wait_stopped "$INSTANCE_ID"
 			start_instance "$INSTANCE_ID"
 			;;
-		waking)
-			log "instance $INSTANCE_ID is waking from a sleep checkpoint; waiting, then stopping it for a clean boot"
-			wait_status "$INSTANCE_ID" running stopped sleeping
-			status=$(jq -r '.status // "unknown"' <<<"$INSTANCE_JSON")
-			if [ "$status" = "running" ] || [ "$status" = "sleeping" ]; then
-				stop_for_clean_boot "$INSTANCE_ID"
+		sleeping | waking)
+			if [ "$status" = waking ]; then
+				wait_status "$INSTANCE_ID" running stopped sleeping
+				status=$(jq -r '.status' <<<"$INSTANCE_JSON")
 			fi
-			start_instance "$INSTANCE_ID"
+			if [ "$status" = stopped ]; then
+				start_instance "$INSTANCE_ID"
+			else
+				# Restart discards stale bootstrap processes, even in cold storage.
+				log "restarting instance $INSTANCE_ID for a clean boot"
+				retry_request POST "/v1/instances/$INSTANCE_ID/restart" "" 10 1 8
+			fi
 			;;
 		starting | restarting | updating | provisioning)
 			log "instance $INSTANCE_ID is $status; waiting for it to settle"
