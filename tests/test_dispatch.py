@@ -1,8 +1,10 @@
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -11,6 +13,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ORB = "amp-01234567-89ab-4000-8000-0123456789ab"
 INSTANCE = "abcd123456"
+SNAPSHOT = "snap-project-abc123"
+SNAPSHOT_TEMPLATE = "amp-snap-" + hashlib.sha256(SNAPSHOT.encode()).hexdigest()[:24]
 
 
 class Agent37Case(unittest.TestCase):
@@ -42,6 +46,8 @@ class Agent37Case(unittest.TestCase):
         # Returns (exit_code, stdout, stderr) for an exec the test runs itself.
         self.exec_reply = None
         self.resizes = []
+        self.metrics = {}
+        self.pending_sizes = []
         self.transitions = []
         test = self
 
@@ -71,7 +77,11 @@ class Agent37Case(unittest.TestCase):
                     if instances and test.list_status:
                         instances = [dict(test.instance, status=test.list_status)]
                     return self.reply(200, {"data": instances})
+                if self.path == f"/v1/instances/{INSTANCE}/metrics?hours=1":
+                    return self.reply(200, test.metrics)
                 if self.path == "/v1/instances/" + INSTANCE:
+                    if test.resizes and test.pending_sizes:
+                        test.instance["resources"]["disk"] = test.pending_sizes.pop(0)
                     return self.reply(200, test.instance) if test.instance else self.reply(404, {})
                 self.reply(404, {})
 
@@ -107,7 +117,7 @@ class Agent37Case(unittest.TestCase):
                     return self.reply(200, {"exit_code": 0, "stdout": "/dev/vda 2097152 2000000 97152 96% /workspace\n"})
                 if self.path.endswith("/resize"):
                     test.resizes.append(json.loads(body))
-                    return self.reply(200, {})
+                    return self.reply(202 if test.pending_sizes else 200, {})
                 self.reply(404, {})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -416,6 +426,28 @@ class DispatchTest(Agent37Case):
                 self.assertEqual(self.transitions, [expected])
 
 class DiskGrowTest(Agent37Case):
+    def test_fresh_metrics_avoid_exec_and_async_resize_waits_for_disk(self):
+        self.instance.update(status="running", resources={"cpu": 2, "memory": 4, "disk": 5})
+        gib = 1024 ** 3
+        self.metrics = {"series": {"disk_bytes": [[int(time.time()), 4 * gib]]},
+                        "limits": {"disk_bytes": 5 * gib}}
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.resizes, [])
+        self.metrics["series"]["disk_bytes"].append([int(time.time()), 4 * gib + 1])
+        self.pending_sizes = [5, 10]
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.resizes, [{"disk": 10}])
+        self.assertEqual(self.instance["resources"]["disk"], 10)
+        self.assertEqual(self.execs, [])
+
+    def test_stale_metrics_fall_back_to_live_disk_check(self):
+        self.instance.update(status="running", resources={"cpu": 2, "memory": 4, "disk": 5})
+        self.metrics = {"series": {"disk_bytes": [[int(time.time()) - 180, 0]]},
+                        "limits": {"disk_bytes": 5 * 1024 ** 3}}
+        self.run_script("disk-grow.sh")
+        self.assertEqual(len(self.execs), 1)
+        self.assertEqual(self.resizes, [{"disk": 10}])
+
     def test_disk_grow_checks_running_state_before_exec(self):
         self.instance.update(template="amp-orb", resources={"cpu": 2, "memory": 4, "disk": 2})
         self.list_status = "running"
@@ -425,6 +457,36 @@ class DiskGrowTest(Agent37Case):
         self.instance["status"] = "running"
         self.run_script("disk-grow.sh")
         self.assertEqual(self.resizes, [{"disk": 7}])
+
+    def test_disk_grow_stops_at_the_disk_cap_of_each_vm_shape(self):
+        # Agent37 gives the 2 vCPU / 4 GB VM shape 60 GB and every larger one 100 GB.
+        for instance_type, resources, resizes in (
+            ("vm", {"cpu": 2, "memory": 4, "disk": 60}, []),
+            ("performance", {"cpu": 2, "memory": 4, "disk": 55}, [{"disk": 60}]),
+            ("vm", {"cpu": 4, "memory": 8, "disk": 95}, [{"disk": 100}]),
+        ):
+            with self.subTest(instance_type=instance_type, resources=resources):
+                self.resizes.clear()
+                self.instance.update(status="running", template="amp-orb", type=instance_type,
+                                     resources=resources)
+                self.list_status = "running"
+                self.run_script("disk-grow.sh")
+                self.assertEqual(self.resizes, resizes)
+
+    def test_disk_grow_monitors_instances_created_from_snapshot_templates(self):
+        self.instance.update(status="running", template=SNAPSHOT_TEMPLATE,
+                             resources={"cpu": 2, "memory": 4, "disk": 2})
+        self.list_status = "running"
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.resizes, [{"disk": 7}])
+
+    def test_disk_grow_ignores_instances_without_orb_metadata(self):
+        self.instance.update(status="running", template="amp-orb", metadata={},
+                             resources={"cpu": 2, "memory": 4, "disk": 2})
+        self.list_status = "running"
+        self.run_script("disk-grow.sh")
+        self.assertEqual(self.execs, [])
+        self.assertEqual(self.resizes, [])
 
     def test_slow_disk_exec_releases_orb_lock_without_resizing(self):
         self.set_config(lock_wait_seconds=1, api_timeout_seconds=3)

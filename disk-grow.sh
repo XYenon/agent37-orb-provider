@@ -2,14 +2,15 @@
 # Grow Agent37 orb disks when their persistent workspace is nearly full.
 #
 # Run by agent37-orb-provider-disk-grow.service/timer. It lists the provider's
-# Agent37 instances, execs `df -P -k` on each instance's mount path, and calls
+# Agent37 instances, checks disk metrics (falling back to df), and calls
 # the resize API with min(current + step, shape max) when the threshold is
 # reached.
 #
 # An instance belongs to this provider only when it carries the
 # metadata.amp_orb_id that dispatch.sh sets on create. Instances made any other
 # way (dashboard, another tool, a hand-written request) are never exec'd or
-# resized, even when they use a monitored template.
+# resized. Instances created from project snapshot templates carry the same
+# metadata, so they are monitored too.
 #
 # Configuration lives in
 #   ${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
@@ -31,8 +32,6 @@ CONFIG_FILE=${XDG_CONFIG_HOME:-$HOME/.config}/agent37-orb-provider/config.json
 CFG_API_KEY=''
 CFG_API_BASE=''
 CFG_EXEC_BASE=''
-CFG_TEMPLATE=''
-CFG_ORB_TYPE_MAP='null'
 CFG_STATE_DIR=''
 CFG_EXEC_RETRY_ATTEMPTS=''
 CFG_EXEC_RETRY_MAX_DELAY=''
@@ -48,8 +47,6 @@ CFG_DISK_GROW_DRY_RUN='false'
 DEFAULT_CONFIG='{
   "api_base": "https://api.agent37.com",
   "exec_base": "https://sandbox.agent37.app",
-  "template": "amp-orb",
-  "orb_type_map": null,
   "state_dir": null,
   "exec_retry_attempts": 10,
   "exec_retry_max_delay": 8,
@@ -80,8 +77,6 @@ load_config() {
 		(.agent37_api_key // ""),
 		.api_base,
 		.exec_base,
-		.template,
-		(.orb_type_map | tojson),
 		(.state_dir // ""),
 		(.exec_retry_attempts | tostring),
 		(.exec_retry_max_delay | tostring),
@@ -94,7 +89,7 @@ load_config() {
 		(.disk_grow.min_free_gb | tostring),
 		(.disk_grow.dry_run | tostring)
 	] | map(tostring) | join("\u001f")' <<<"$config") || die "cannot parse configuration from $CONFIG_FILE"
-	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE CFG_TEMPLATE CFG_ORB_TYPE_MAP \
+	IFS=$'\x1f' read -r CFG_API_KEY CFG_API_BASE CFG_EXEC_BASE \
 		CFG_STATE_DIR CFG_EXEC_RETRY_ATTEMPTS CFG_EXEC_RETRY_MAX_DELAY \
 		CFG_API_TIMEOUT_SECONDS CFG_LOCK_WAIT_SECONDS CFG_DEBUG CFG_DISK_GROW_ENABLED \
 		CFG_DISK_GROW_STEP_GB CFG_DISK_GROW_THRESHOLD_PERCENT CFG_DISK_GROW_MIN_FREE_GB \
@@ -126,34 +121,21 @@ shape_max() {
 	esac
 }
 
-load_templates() {
-	jq -nr --arg default "$CFG_TEMPLATE" --argjson map "$CFG_ORB_TYPE_MAP" '
-    ([ $default ] + (if ($map | type) == "object" then ($map | to_entries | map(.value.template // $default)) else [] end))
-    | unique
-    | .[]
-  '
-}
-
-poll_running() {
-	local id=$1 attempt=1 status
+wait_for_disk() {
+	local id=$1 target=$2 attempt=1
 	while [ "$attempt" -le 60 ]; do
 		api GET "/v1/instances/$id"
 		if [ "$HTTP_STATUS" = 200 ]; then
-			status=$(jq -r '.status // "unknown"' <<<"$HTTP_BODY" 2>/dev/null || printf 'unknown\n')
-		else
-			status=unknown
+			if jq -e '.status == "failed"' <<<"$HTTP_BODY" >/dev/null; then
+				log "instance $id failed after resize"
+				return 1
+			fi
+			jq -e --argjson target "$target" '.resources.disk | numbers | . >= $target' <<<"$HTTP_BODY" >/dev/null && return 0
 		fi
-		case "$status" in
-		running) return 0 ;;
-		failed)
-			log "instance $id failed after resize"
-			return 1
-			;;
-		esac
 		sleep 2
 		attempt=$((attempt + 1))
 	done
-	log "instance $id did not return to running after resize"
+	log "instance $id did not reach ${target}G before the resize check timed out"
 	return 1
 }
 
@@ -180,7 +162,7 @@ grow_disk() {
 		log "resize accepted with 202; polling $id"
 		exec {ORB_LOCK_FD}>&-
 		lock_deadline=''
-		poll_running "$id" || true
+		wait_for_disk "$id" "$new" || true
 		;;
 	*)
 		log "resize failed with $HTTP_STATUS: $HTTP_BODY"
@@ -190,9 +172,8 @@ grow_disk() {
 }
 
 check_instance() (
-	local id=$1 status=$2 type=$3 cpu=$4 memory=$5 disk=$6 orb=$7 max line used avail capacity used_percent min_free_kb
-	local check_name lock_deadline mount
-	check_name="disk-grow-df-$id-$(date +%s)"
+	local id=$1 status=$2 type=$3 cpu=$4 memory=$5 disk=$6 orb=$7 max avail used_percent min_free_kb
+	local sample='' lock_deadline mount
 	if [ "$status" != running ]; then
 		debug "skip $id: status $status"
 		return 0
@@ -206,13 +187,33 @@ check_instance() (
 		debug "skip $id: disk ${disk}G is at the ${max}G shape max"
 		return 0
 	fi
+	# Host metrics never wake an instance. New disks can take two samples to appear.
+	api GET "/v1/instances/$id/metrics?hours=1"
+	if [ "$HTTP_STATUS" = 200 ]; then
+		sample=$(jq -er --argjson disk "$disk" '
+			.limits.disk_bytes as $limit
+			| select($limit == $disk * 1073741824)
+			| .series.disk_bytes[-1] as [$time, $used]
+			| select($time | numbers | . >= now - 120 and . <= now)
+			| select($used | numbers | . >= 0)
+			| [($used * 100 / $limit | floor), (($limit - $used) / 1024 | floor)] | @tsv
+		' <<<"$HTTP_BODY" 2>/dev/null) || sample=''
+	fi
+	min_free_kb=$((CFG_DISK_GROW_MIN_FREE_GB * 1024 * 1024))
+	if [ -n "$sample" ]; then
+		read -r used_percent avail <<<"$sample"
+		if [ "$used_percent" -lt "$CFG_DISK_GROW_THRESHOLD_PERCENT" ] && [ "$avail" -ge "$min_free_kb" ]; then
+			debug "$id ${used_percent}% used, ${avail} KB free, disk ${disk}G; ok"
+			return 0
+		fi
+	fi
 	lock_deadline=$(orb_lock_deadline) || die 'cannot read disk grow lock clock'
 	try_orb_lock "$orb" || {
 		[ "$?" = 1 ] || return 1
 		log "skip $id: Orb lock busy"
 		return 0
 	}
-	# Exec can wake a sleeping instance. Recheck under the Orb lock before df.
+	# Recheck under the Orb lock before resize or Exec, which can wake a sleeper.
 	api GET "/v1/instances/$id"
 	if [ "$HTTP_STATUS" != 200 ] || ! jq -e --arg orb "$orb" --argjson disk "$disk" '
 		.status == "running" and .metadata.amp_orb_id == $orb and .resources.disk == $disk
@@ -220,32 +221,26 @@ check_instance() (
 		log "skip $id: instance changed before disk check"
 		return 0
 	fi
-	mount=$(jq -r '.mount_path // empty' <<<"$HTTP_BODY")
-	if [[ $mount != /* || $mount == / ]]; then
-		log "skip $id: instance has no usable mount_path"
-		return 0
+	if [ -z "$sample" ]; then
+		mount=$(jq -r '.mount_path // empty' <<<"$HTTP_BODY")
+		if [[ $mount != /* || $mount == / ]]; then
+			log "skip $id: instance has no usable mount_path"
+			return 0
+		fi
+		if ! retry_exec "$id" "df -P -k $(shell_quote "$mount") | tail -n 1" "disk-grow-df-$id-$(date +%s)"; then
+			log "skip $id: cannot read $mount usage"
+			return 0
+		fi
+		sample=$(jq -r '
+			.stdout | capture("(?m)^\\S+ +[0-9]+ +[0-9]+ +(?<free>[0-9]+) +(?<pct>[0-9]+)%")
+			| [.pct, .free] | @tsv
+		' <<<"$HTTP_BODY") || sample=''
+		if [ -z "$sample" ]; then
+			log "skip $id: cannot parse df output"
+			return 0
+		fi
+		read -r used_percent avail <<<"$sample"
 	fi
-	if ! retry_exec "$id" "df -P -k $(shell_quote "$mount") | tail -n 1" "$check_name"; then
-		log "skip $id: cannot read $mount usage"
-		return 0
-	fi
-	# stdout keeps whatever trailing newlines `df` produced, and CRLF or blank lines can
-	# appear too, so take the last line that holds anything but spaces.
-	line=$(jq -r '.stdout // ""
-		| split("\n")
-		| map(sub("\r$"; ""))
-		| map(select(test("^[[:space:]]*$") | not))
-		| last // ""' <<<"$HTTP_BODY")
-	# IFS is newline+tab for the instance list, so split the df line explicitly.
-	IFS=' ' read -r _ _ used avail capacity _ <<<"$line" || true
-	used_percent=${capacity%%%}
-	case "$used:$avail:$used_percent" in
-	*[!0-9:]* | :* | *::*)
-		log "skip $id: cannot parse df output: $line"
-		return 0
-		;;
-	esac
-	min_free_kb=$((CFG_DISK_GROW_MIN_FREE_GB * 1024 * 1024))
 	if [ "$used_percent" -ge "$CFG_DISK_GROW_THRESHOLD_PERCENT" ] || [ "$avail" -lt "$min_free_kb" ]; then
 		log "$id ${used_percent}% used, ${avail} KB free, disk ${disk}G; growing"
 		grow_disk "$id" "$disk" "$max" || true
@@ -276,38 +271,22 @@ main() {
 	require_integer 'api_timeout_seconds' "$CFG_API_TIMEOUT_SECONDS" 1 600
 	require_integer 'lock_wait_seconds' "$CFG_LOCK_WAIT_SECONDS" 1 600
 
-	local templates
-	templates=$(load_templates) || die "cannot read template or orb_type_map from $CONFIG_FILE"
-	if [ -z "$templates" ]; then
-		die "no templates to monitor; set template or orb_type_map in $CONFIG_FILE"
-	fi
-	debug "monitoring templates: $(tr '\n' ' ' <<<"$templates")"
-
 	open_lock "$CFG_STATE_DIR/disk-grow.lock"
 
 	api GET '/v1/instances'
 	[ "$HTTP_STATUS" = 200 ] || die "instance list failed with $HTTP_STATUS: $HTTP_BODY"
 	local instances=$HTTP_BODY
 	local count=0
-	local id status template type cpu memory disk orb_id
-	while IFS=$'\t' read -r id status template type cpu memory disk orb_id; do
+	local id status type cpu memory disk orb_id
+	while IFS=$'\t' read -r id status type cpu memory disk orb_id; do
 		[ -n "$id" ] || continue
-		if [ -z "$orb_id" ]; then
-			debug "skip $id: no metadata.amp_orb_id, not created by this provider"
-			continue
-		fi
-		if ! grep -qxF "$template" <<<"$templates"; then
-			debug "skip $id: template $template is not monitored"
-			continue
-		fi
 		check_instance "$id" "$status" "$type" "$cpu" "$memory" "$disk" "$orb_id"
 		count=$((count + 1))
 	done < <(
-		jq -r --arg templates "$templates" '
-      ($templates | split("\n")) as $template_list
-      | .data[]
-      | select(.template as $t | $template_list | index($t) != null)
-      | [.id, .status, .template, (.type // "default"), (.resources.cpu // 0), (.resources.memory // 0), (.resources.disk // 0), (.metadata.amp_orb_id // "")]
+		jq -r '
+      .data[]
+      | select((.metadata.amp_orb_id // "") != "")
+      | [.id, .status, (.type // "default"), (.resources.cpu // 0), (.resources.memory // 0), (.resources.disk // 0), .metadata.amp_orb_id]
       | @tsv
     ' <<<"$instances"
 	)
