@@ -25,7 +25,7 @@
     "vm-arch-xl": {"template":"amp-orb-arch","type":"vm","cpu":4,"memory":32,"disk":5}
   },
   "mount_path": "/home/user/workspace",
-  "bootstrap_log": "/home/user/.amp-bootstrap.log",
+  "bootstrap_log": "/home/user/.cache/amp/logs/bootstrap.log",
   "cache_dirs": [
     ".cache",
     ".npm",

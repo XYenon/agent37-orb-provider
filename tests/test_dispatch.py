@@ -166,8 +166,8 @@ class DispatchTest(Agent37Case):
         defaults = json.loads((ROOT / "config.example.json").read_text())["cache_dirs"]
         self.assertIn("set -- " + " ".join(f"'{path}'" for path in defaults), bootstrap)
         self.assertNotIn("link_cache_dir()", bootstrap)
-        self.assertIn(": > '/home/user/.amp-bootstrap.log'", bootstrap)
-        self.assertIn("exec amp orb bootstrap </dev/null >> '/home/user/.amp-bootstrap.log' 2>&1",
+        self.assertIn(": > '/home/user/.cache/amp/logs/bootstrap.log'", bootstrap)
+        self.assertIn("exec amp orb bootstrap </dev/null >> '/home/user/.cache/amp/logs/bootstrap.log' 2>&1",
                       bootstrap)
 
     def test_background_check_waits_for_amp_and_rejects_zombies(self):
@@ -286,6 +286,62 @@ class DispatchTest(Agent37Case):
                     "dispatch.sh", success=False, ORB_OPERATION="spawn", ORB_ID=ORB,
                     ORB_TOKEN="test-orb-token"))
                 self.assertEqual(self.created, [])
+
+    def test_missing_bootstrap_reports_what_the_bootstrap_logged(self):
+        self.set_config(bootstrap_check_timeout_seconds=1,
+                        bootstrap_log=str(self.base / ".cache/amp/logs/bootstrap.log"))
+        logs = self.base / ".cache/amp/logs"
+        logs.mkdir(parents=True)
+        (logs / "cli.log").write_text(
+            '{"@timestamp":"2026-12-23T13:14:28.367Z","level":"INFO",'
+            '"message":"Connected to thread actor; announcing sandbox","logger":"headless-bootstrap"}\n'
+            '{"@timestamp":"2026-12-23T13:14:28.368Z","level":"ERROR","message":"tunnel closed",'
+            '"logger":"headless-bootstrap","code":"ECONNRESET"}\n'
+            '{"@timestamp":"2026-12-23T13:14:28.369Z","level":"INFO","message":"other logger",'
+            '"logger":"other"}\n')
+
+        def run_check(command):
+            if not command.startswith("state="):
+                return None
+            command = command.replace("/proc/", f"{self.base}/empty/")
+            result = subprocess.run(["sh", "-c", command], capture_output=True, text=True, timeout=10)
+            return result.returncode, result.stdout, result.stderr
+
+        self.exec_reply = run_check
+        output = self.spawn(success=False)
+        self.assertIn("bootstrap process is not running", output)
+        self.assertIn("last bootstrap log lines:\n"
+                      "INFO: Connected to thread actor; announcing sandbox\n"
+                      "ERROR: tunnel closed", output)
+        self.assertNotIn("@timestamp", output)
+        self.assertNotIn("other logger", output)
+
+    def test_relative_bootstrap_log_uses_sibling_cli_log(self):
+        self.set_config(bootstrap_log="bootstrap.log")
+        self.spawn()
+        check = next(command for command in self.execs if command.startswith("state="))
+        self.assertIn("./cli.log", check)
+
+    def test_spawn_creates_the_bootstrap_log_directory_before_starting(self):
+        del self.instance["mount_path"]
+        self.set_config(bootstrap_log=str(self.base / ".cache/amp/logs/bootstrap.log"))
+        fake_bin = self.base / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "amp").write_text('#!/bin/sh\necho "fake amp $*"\n')
+        (fake_bin / "amp").chmod(0o755)
+
+        def run_start(command):
+            if not command.startswith("set -eu"):
+                return None
+            path = f"{fake_bin}{os.pathsep}{os.environ['PATH']}"
+            result = subprocess.run(["sh", "-c", command], env=dict(os.environ, PATH=path),
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode, result.stdout, result.stderr
+
+        self.exec_reply = run_start
+        self.spawn()
+        self.assertEqual((self.base / ".cache/amp/logs/bootstrap.log").read_text(),
+                         "fake amp orb bootstrap\n")
 
 class DiskGrowTest(Agent37Case):
     def test_disk_grow_checks_running_state_before_exec(self):

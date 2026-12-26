@@ -64,7 +64,7 @@ DEFAULT_CONFIG='{
   "resources": {"cpu": 2, "memory": 4, "disk": 2},
   "orb_type_map": null,
   "mount_path": "/home/user/workspace",
-  "bootstrap_log": "/home/user/.amp-bootstrap.log",
+  "bootstrap_log": "/home/user/.cache/amp/logs/bootstrap.log",
   "cache_dirs": [
     ".cache", ".npm", ".bun/install/cache", ".local/share/pnpm/store", ".cargo/registry", ".cargo/git",
     "go/pkg/mod", ".gradle/caches", ".m2/repository", ".nuget/packages", ".yarn/berry/cache", "/tmp", "/nix",
@@ -474,19 +474,34 @@ export ORB_TOKEN=$(shell_quote "$ORB_TOKEN")"
 		cmd="$cmd
 export AMP_URL=$(shell_quote "$AMP_URL")"
 	fi
+	# A redirect into a missing directory stops the shell before the bootstrap starts,
+	# and a new orb may not have the log directory yet.
 	cmd="$cmd
+mkdir -p $(shell_quote "$(dirname -- "$CFG_BOOTSTRAP_LOG")")
 : > $(shell_quote "$CFG_BOOTSTRAP_LOG")
 $(cache_command)
 exec amp orb bootstrap </dev/null >> $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>&1"
 	printf '%s' "$cmd"
 }
 
+# While it starts normally, the bootstrap writes nothing to the log it is started with.
+# When it is not running, also show what its logger wrote to the Amp CLI log beside it,
+# as "LEVEL: message".
 bootstrap_check_command() {
-	local pid=$1
+	local pid=$1 cli_log
+	cli_log=$(dirname -- "$CFG_BOOTSTRAP_LOG")/cli.log
 	cat <<EOF
 state=\$(sed 's/^.*) //;s/ .*//' /proc/$pid/stat 2>/dev/null)
 case "\$state" in
-  ''|Z|X) tail -n 50 $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>/dev/null; exit 1 ;;
+''|Z|X)
+  echo "bootstrap process is not running"
+  tail -n 50 $(shell_quote "$CFG_BOOTSTRAP_LOG") 2>/dev/null || true
+  log_lines=\$(grep -F 'headless-bootstrap' $(shell_quote "$cli_log") 2>/dev/null | tail -n 20)
+  if [ -n "\$log_lines" ]; then
+    echo "last bootstrap log lines:"
+    printf '%s\n' "\$log_lines" | sed -E 's/.*"level":"([A-Z]+)","message":"([^"]*)".*/\1: \2/'
+  fi
+  exit 1 ;;
 esac
 # While the cache script runs, this PID is still sh -c, with the token in argv.
 tr '\000' ' ' < /proc/$pid/cmdline | grep -Eq '(^|/)amp orb bootstrap $' || exit 2
